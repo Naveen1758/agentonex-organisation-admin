@@ -3,12 +3,13 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass
-from typing import Iterator, Protocol
+from typing import Any, Iterator, Protocol
 
 import jwt
 from fastapi import Depends, HTTPException, Request, status
 
 from agentonex_authz.mapping import ROLE_PERMISSIONS
+from agentonex_authz.effective import merge_resource_scopes
 from agentonex_authz.roles import CanonicalRole, normalize_role
 from agentonex_platform_api.db.database import scoped_rls_connection
 from agentonex_platform_api.security.cookies import (
@@ -421,31 +422,11 @@ def resolve_principal_resource_scopes(
         request.app.state, "org_custom_role_store", {}
     )
     tenant_roles = custom_store.get(principal.tenant_id, {})
-    merged: dict[str, dict[str, dict[str, Any]]] = {}
-    for raw_role in principal.raw_roles:
-        rec = tenant_roles.get(raw_role.strip().lower())
-        raw_scopes = rec.get("resource_scopes") if isinstance(rec, dict) else None
-        if not isinstance(raw_scopes, dict):
-            continue
-        for layer_code, res_map in raw_scopes.items():
-            if not isinstance(res_map, dict):
-                continue
-            target_layer = merged.setdefault(layer_code, {})
-            for res_key, sel in res_map.items():
-                if not isinstance(sel, dict):
-                    continue
-                mode = str(sel.get("mode", "ALL")).upper()
-                ids = [str(x) for x in (sel.get("ids") or [])]
-                prev = target_layer.get(res_key)
-                if prev is None:
-                    target_layer[res_key] = {"mode": mode, "ids": list(dict.fromkeys(ids))}
-                elif prev["mode"] == "ALL" or mode == "ALL":
-                    target_layer[res_key] = {"mode": "ALL", "ids": []}
-                else:
-                    target_layer[res_key] = {
-                        "mode": "SELECTED",
-                        "ids": list(dict.fromkeys([*prev["ids"], *ids])),
-                    }
+    merged = merge_resource_scopes(
+        (rec.get("resource_scopes") or {})
+        for rec in (tenant_roles.get(r.strip().lower()) for r in principal.raw_roles)
+        if isinstance(rec, dict)
+    )
     return merged
 
 

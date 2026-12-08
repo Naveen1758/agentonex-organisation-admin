@@ -8,6 +8,7 @@ from typing import Any
 
 from sqlalchemy import Engine, text
 
+from agentonex_authz.effective import effective_access, merge_resource_scopes
 from agentonex_platform_api.db.database import scoped_rls_connection
 from agentonex_platform_api.security.audit import (
     GENESIS_HASH,
@@ -777,29 +778,7 @@ class PostgresOrgAdminRepository:
                 ),
                 {"names": lowered},
             ).fetchall()
-        merged: dict[str, dict[str, dict[str, Any]]] = {}
-        for (raw_scopes,) in rows:
-            if not isinstance(raw_scopes, dict):
-                continue
-            for layer_code, res_map in raw_scopes.items():
-                if not isinstance(res_map, dict):
-                    continue
-                target_layer = merged.setdefault(layer_code, {})
-                for res_key, sel in res_map.items():
-                    if not isinstance(sel, dict):
-                        continue
-                    mode = str(sel.get("mode", "ALL")).upper()
-                    ids = [str(x) for x in (sel.get("ids") or [])]
-                    prev = target_layer.get(res_key)
-                    if prev is None:
-                        target_layer[res_key] = {"mode": mode, "ids": list(dict.fromkeys(ids))}
-                    elif prev["mode"] == "ALL" or mode == "ALL":
-                        target_layer[res_key] = {"mode": "ALL", "ids": []}
-                    else:
-                        target_layer[res_key] = {
-                            "mode": "SELECTED",
-                            "ids": list(dict.fromkeys([*prev["ids"], *ids])),
-                        }
+        merged = merge_resource_scopes(raw_scopes for (raw_scopes,) in rows)
         return merged
 
     def delete_custom_role(self, tenant_id: str, role_name: str) -> str:
@@ -1569,12 +1548,29 @@ class PostgresOrgAdminRepository:
                 }
         return None
 
-    def get_user_permissions_by_email(self, email: str) -> dict[str, Any] | None:
-        """Resolve authoritative Control Plane roles, allowed_layers, permissions, and resource_scopes by email."""
+    def get_user_permissions_by_email(self, email: str, tenant_id: str | None = None) -> dict[str, Any] | None:
+        """Resolve authoritative Control Plane roles, allowed_layers, permissions, and resource_scopes by email.
+
+        ``tenant_id`` selects one organisation for members of several; otherwise the active, most recent
+        membership is used. ``memberships`` lists all of the user's organisations.
+        """
         email_lower = email.strip().lower()
         if not email_lower:
             return None
+        if tenant_id is not None:
+            try:
+                tenant_id = str(uuid.UUID(tenant_id))
+            except ValueError:
+                return None
         with scoped_rls_connection(self._engine, role="SUPER_ADMIN") as conn:
+            membership_rows = conn.execute(
+                text(
+                    "SELECT tu.tenant_id::text, tu.status FROM tenant_users tu "
+                    "WHERE LOWER(tu.email) = :em ORDER BY tu.created_at"
+                ),
+                {"em": email_lower},
+            ).fetchall()
+            memberships = [{"tenant_id": str(r[0]), "status": str(r[1])} for r in membership_rows]
             row = conn.execute(
                 text(
                     "SELECT tu.id::text AS user_id, tu.tenant_id::text AS tenant_id, tu.email, "
@@ -1585,12 +1581,14 @@ class PostgresOrgAdminRepository:
                     "JOIN tenants t ON t.id = tu.tenant_id "
                     "LEFT JOIN tenant_layer_permissions tlp ON tlp.tenant_id = t.id "
                     "WHERE LOWER(tu.email) = :em "
+                    "AND (CAST(:tid AS uuid) IS NULL OR tu.tenant_id = CAST(:tid AS uuid)) "
                     "ORDER BY (tu.status = 'ACTIVE') DESC, tu.created_at DESC LIMIT 1"
                 ),
-                {"em": email_lower},
+                {"em": email_lower, "tid": tenant_id},
             ).mappings().fetchone()
             if row is None:
-                return None
+                return {"found": False, "email": email_lower, "roles": [], "allowed_layers": [],
+                        "permissions": [], "memberships": memberships} if memberships else None
 
             user_id = str(row["user_id"])
             tenant_id = str(row["tenant_id"])
@@ -1616,42 +1614,27 @@ class PostgresOrgAdminRepository:
                 tenant_layers.add("OBSERVABILITY")
             effective_layers = sorted(user_layers.intersection(tenant_layers)) if tenant_layers else sorted(user_layers)
 
-            from agentonex_authz.mapping import ROLE_PERMISSIONS
-            from agentonex_authz.roles import normalize_role
-
-            perms: set[str] = set()
-            for r in roles:
-                try:
-                    canon = normalize_role(r)
-                except ValueError:
-                    canon = None
-                if canon is not None:
-                    for p in ROLE_PERMISSIONS.get(canon, set()):
-                        s = str(p).strip()
-                        if s and not s.startswith("platform:"):
-                            perms.add(s)
-
+            custom_records: dict[str, dict[str, Any]] = {}
             if roles:
                 lowered = [r.strip().lower() for r in roles]
-                custom_rows = conn.execute(
+                for name, perms_col, scopes_col in conn.execute(
                     text(
-                        "SELECT permissions FROM tenant_custom_roles "
+                        "SELECT name, permissions, resource_scopes FROM tenant_custom_roles "
                         "WHERE tenant_id = CAST(:tid AS uuid) AND LOWER(name) = ANY(:names)"
                     ),
                     {"tid": tenant_id, "names": lowered},
-                ).fetchall()
-                for crow in custom_rows:
-                    for p in crow[0] or []:
-                        s = str(p).strip()
-                        if s and not s.startswith("platform:"):
-                            perms.add(s)
+                ).fetchall():
+                    custom_records[str(name).lower()] = {
+                        "permissions": list(perms_col or []),
+                        "resource_scopes": dict(scopes_col or {}),
+                    }
+            access = effective_access(roles, custom_records)
 
             effective_status = (
                 "SUSPENDED"
                 if str(row["tenant_status"]).upper() == "FROZEN" or str(row["user_status"]).upper() != "ACTIVE"
                 else "ACTIVE"
             )
-            resource_scopes = self.get_resource_scopes_for_roles(tenant_id, roles) if roles else {}
             return {
                 "found": True,
                 "user_id": user_id,
@@ -1660,8 +1643,9 @@ class PostgresOrgAdminRepository:
                 "status": effective_status,
                 "roles": roles,
                 "allowed_layers": effective_layers,
-                "permissions": sorted(perms),
-                "resource_scopes": resource_scopes,
+                "permissions": access["permissions"],
+                "resource_scopes": access["resource_scopes"],
+                "memberships": memberships,
             }
 
     def delete_user(self, tenant_id: str, user_id: str) -> dict[str, Any] | None:

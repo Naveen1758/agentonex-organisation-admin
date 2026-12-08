@@ -19,6 +19,8 @@ from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.datavalidation import DataValidation
 from pydantic import BaseModel, Field
 
+from agentonex_authz.effective import effective_access, granting_roles
+from agentonex_authz.evaluators import check_permission_match
 from agentonex_authz.custom_roles import expand_permission_wildcards, invalid_custom_role_permissions
 from agentonex_authz.mapping import ROLE_PERMISSIONS
 from agentonex_authz.role_assignment import Denial, RoleRef, check_role_assignment
@@ -1184,6 +1186,76 @@ def create_org_user(
         },
     )
     return {"user": user_record, "audit_hash": audit_entry.record_hash, "keycloak_sync": kc_sync}
+
+
+@router.get("/users/{user_id}/effective-permissions")
+def get_org_user_effective_permissions(
+    user_id: str,
+    request: Request,
+    principal: AuthenticatedPrincipal = Depends(require_tenant_admin),
+) -> dict[str, Any]:
+    """What a member can actually do: merged permissions, resource scopes, layers, and which role grants what.
+
+    Computed with the same resolver the subdomains receive, so this view matches enforcement.
+    """
+    assert principal.tenant_id is not None
+    record = _find_org_user(request, principal.tenant_id, user_id)
+    if record is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Member not found.")
+    profile = _get_tenant_profile(request, principal.tenant_id)
+    licensed = set(profile.get("allowed_layers") or [])
+    roles = [str(r) for r in (record.get("roles") or [])]
+    customs = {str(r["role"]).lower(): r for r in _get_custom_roles_for_tenant(request, principal.tenant_id)}
+    access = effective_access(roles, customs)
+    user_layers = {str(l) for l in (record.get("allowed_layers") or [])}
+    effective_layers = sorted(user_layers & licensed)
+    member_active = str(record.get("status", "ACTIVE")).upper() == "ACTIVE"
+    tenant_active = str(profile.get("status", "ACTIVE")).upper() not in {"FROZEN", "SUSPENDED"}
+
+    granted = set(access["permissions"])
+    tree: list[dict[str, Any]] = []
+    for layer in build_layer_catalog(request, licensed):
+        layer_code = str(layer["layer_code"])
+        modules_out = []
+        for mod in layer["modules"]:
+            ops = mod.get("operations") or [
+                {"action": op, "label": op, "code": spec["code"], "aliases": spec.get("aliases", [])}
+                for op, spec in mod["crudx"].items()
+            ]
+            actions = []
+            for op in ops:
+                codes = [op["code"], *op.get("aliases", [])]
+                if any(check_permission_match(granted, c) for c in codes):
+                    by = sorted({r for c in codes for r in granting_roles(access["roles"], c)})
+                    actions.append({"action": op["action"], "label": op.get("label", op["action"]),
+                                    "code": op["code"], "granted_by": by})
+            if actions:
+                modules_out.append({"id": mod["id"], "node_id": mod.get("node_id"), "category": mod.get("category"),
+                                    "name": mod["name"], "actions": actions})
+        if modules_out:
+            tree.append({
+                "layer_code": layer_code,
+                "label": layer["label"],
+                "layer_enabled": layer_code in effective_layers,
+                "resource_scopes": access["resource_scopes"].get(layer_code, {}),
+                "modules": modules_out,
+            })
+
+    return {
+        "user": {
+            "id": record.get("id"),
+            "email": record.get("email"),
+            "name": f"{record.get('first_name', '')} {record.get('last_name', '')}".strip(),
+            "status": record.get("status", "ACTIVE"),
+        },
+        # A suspended member or frozen organisation gets nothing, whatever the roles say.
+        "effective_status": "ACTIVE" if member_active and tenant_active else "SUSPENDED",
+        "roles": access["roles"],
+        "layers": {"assigned": sorted(user_layers), "licensed": sorted(licensed), "effective": effective_layers},
+        "permissions": access["permissions"],
+        "resource_scopes": access["resource_scopes"],
+        "tree": tree,
+    }
 
 
 @router.patch("/users/{user_id}")

@@ -90,3 +90,20 @@ with the safeguards above.
 - Resource pickers come from the resource types each registered subdomain declares.
 - Layers with more than 12 features start collapsed.
 - Review step lists every granted feature and action by layer and group ("everything else is denied").
+
+## Phase 4 — users, role assignment, effective permissions (2026-12-08)
+
+### API changes
+| Endpoint | Change |
+|---|---|
+| `GET /api/v1/org-admin/users/{user_id}/effective-permissions` | **New.** Tenant admin. Merged permissions, resource scopes, assigned/licensed/effective layers, `effective_status` (SUSPENDED if member or organisation is suspended), per-role breakdown, and a feature tree where every granted action lists the role(s) granting it. 404 for members of other organisations |
+| `GET /api/v1/edge/user-permissions` | New optional `tenant_id` query param selects one organisation for members of several; response adds `memberships` (all of the user's organisations). Unknown/foreign `tenant_id` returns `found: false` |
+
+### Internals
+- `agentonex_authz.effective` is now the single resolver (`effective_access`, `merge_resource_scopes`) used by request
+  auth, the Postgres and in-memory permission lookups, and the admin view — previously three copies.
+- Portal: "View Effective Access" button on each member row (`EffectivePermissionsModal.tsx`).
+
+### Not yet done
+- BI and Agento do not pass `tenant_id` yet, so a member of several organisations is resolved to their most recent
+  active membership in those services. Wiring that is part of Phase 5 (enforcement).

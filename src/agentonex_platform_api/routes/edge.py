@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 
+from agentonex_authz.effective import effective_access
 from agentonex_authz.roles import CanonicalRole
 from agentonex_platform_api.routes.auth_session import _resolve_company_layers
 from agentonex_platform_api.security.auth import (
@@ -108,61 +109,63 @@ def authorize_edge_request(
 def resolve_user_permissions_for_layer_service(
     request: Request,
     email: str = Query(..., min_length=3, max_length=255),
+    tenant_id: str | None = Query(default=None, max_length=64),
 ) -> dict[str, object]:
-    """Internal control-plane lookup returning a user's Role Builder permissions & layer clearances."""
+    """Internal control-plane lookup returning a user's Role Builder permissions & layer clearances.
+
+    ``tenant_id`` selects one organisation for members of several. Without it the user's active membership is
+    used (most recent first); ``memberships`` lists every organisation the user belongs to.
+    """
     email_lower = email.strip().lower()
+    not_found: dict[str, object] = {
+        "found": False, "email": email_lower, "roles": [], "allowed_layers": [], "permissions": [], "memberships": [],
+    }
     repo = getattr(request.app.state, "org_repo", None)
     if repo is not None:
-        data = repo.get_user_permissions_by_email(email_lower)
-        if data is None:
-            return {"found": False, "email": email_lower, "roles": [], "allowed_layers": [], "permissions": []}
-        return data
+        data = repo.get_user_permissions_by_email(email_lower, tenant_id=tenant_id)
+        return data if data is not None else not_found
 
-    # In-memory fallback for unit tests
-    from agentonex_authz.mapping import ROLE_PERMISSIONS
-    from agentonex_authz.roles import normalize_role
-
+    # In-memory fallback (tests / local dev without Postgres).
     user_store: dict[str, dict[str, dict[str, object]]] = getattr(request.app.state, "org_user_store", {})
     custom_store: dict[str, dict[str, dict[str, object]]] = getattr(request.app.state, "org_custom_role_store", {})
     tenant_store: dict[str, dict[str, object]] = getattr(request.app.state, "tenant_store", {})
 
-    for tid, members in user_store.items():
-        for rec in members.values():
-            if str(rec.get("email", "")).lower() == email_lower:
-                roles = [str(r) for r in (rec.get("roles") or [])]  # type: ignore[union-attr]
-                user_layers = {str(l) for l in (rec.get("allowed_layers") or [])}  # type: ignore[union-attr]
-                tenant_rec = next((t for t in tenant_store.values() if t.get("id") == tid), None)
-                tenant_layers = (
-                    {str(l) for l in (tenant_rec.get("allowed_layers") or [])}  # type: ignore[union-attr]
-                    if tenant_rec
-                    else user_layers
-                )
-                perms: set[str] = set()
-                for r in roles:
-                    try:
-                        canon = normalize_role(r)
-                    except ValueError:
-                        canon = None
-                    if canon is not None:
-                        perms.update(p.value for p in ROLE_PERMISSIONS.get(canon, set()))
-                role_keys = {r.lower() for r in roles}
-                for cr in custom_store.get(tid, {}).values():
-                    # Records created through the API are keyed by "role"; older fixtures use "name".
-                    cr_name = str(cr.get("role") or cr.get("name") or "").lower()
-                    if cr_name in role_keys:
-                        for p in cr.get("permissions") or []:  # type: ignore[union-attr]
-                            s = str(p).strip()
-                            if s and not s.startswith("platform:"):
-                                perms.add(s)
-                return {
-                    "found": True,
-                    "user_id": rec.get("id"),
-                    "email": email_lower,
-                    "tenant_id": tid,
-                    "status": rec.get("status", "ACTIVE"),
-                    "roles": roles,
-                    "allowed_layers": sorted(user_layers.intersection(tenant_layers)),
-                    "permissions": sorted(perms),
-                }
+    matches = [
+        (tid, rec)
+        for tid, members in user_store.items()
+        for rec in members.values()
+        if str(rec.get("email", "")).lower() == email_lower
+    ]
+    memberships = [{"tenant_id": tid, "status": str(rec.get("status", "ACTIVE"))} for tid, rec in matches]
+    if tenant_id is not None:
+        matches = [m for m in matches if m[0] == tenant_id]
+    matches.sort(key=lambda m: str(m[1].get("status", "ACTIVE")).upper() != "ACTIVE")
+    if not matches:
+        return {**not_found, "memberships": memberships}
 
-    return {"found": False, "email": email_lower, "roles": [], "allowed_layers": [], "permissions": []}
+    tid, rec = matches[0]
+    roles = [str(r) for r in (rec.get("roles") or [])]  # type: ignore[union-attr]
+    user_layers = {str(l) for l in (rec.get("allowed_layers") or [])}  # type: ignore[union-attr]
+    tenant_rec = next((t for t in tenant_store.values() if t.get("id") == tid), None)
+    tenant_layers = (
+        {str(l) for l in (tenant_rec.get("allowed_layers") or [])}  # type: ignore[union-attr]
+        if tenant_rec
+        else user_layers
+    )
+    # Records created through the API are keyed by "role"; older fixtures use "name".
+    customs = {
+        str(cr.get("role") or cr.get("name") or "").lower(): cr for cr in custom_store.get(tid, {}).values()
+    }
+    access = effective_access(roles, customs)
+    return {
+        "found": True,
+        "user_id": rec.get("id"),
+        "email": email_lower,
+        "tenant_id": tid,
+        "status": rec.get("status", "ACTIVE"),
+        "roles": roles,
+        "allowed_layers": sorted(user_layers.intersection(tenant_layers)),
+        "permissions": access["permissions"],
+        "resource_scopes": access["resource_scopes"],
+        "memberships": memberships,
+    }
