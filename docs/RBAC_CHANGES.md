@@ -72,3 +72,21 @@ retries, no-op without `PLATFORM_INTERNAL_TOKEN`). platform-api registers its ow
 ### Rules
 `AGENTS.md` §4 (Agento, agentonex-business) updated: per-tenant custom roles are allowed through the Control Plane,
 with the safeguards above.
+
+## Phase 3 — role builder (2026-12-08)
+
+### Server (authoritative)
+| Endpoint | Change |
+|---|---|
+| `POST/PATCH /api/v1/org-admin/roles` | **Parent/child rule enforced:** any action on a registered feature adds that feature's view permission (response returns the stored set) |
+| `POST/PATCH /api/v1/org-admin/roles` | `resource_scopes` may only name resource types the registered layer declares (422 otherwise; unregistered layers unchecked) |
+| Audit `ORG_ROLE_CREATED` / `ORG_ROLE_UPDATED` | Payload now includes `resource_scopes` |
+
+### Portal role builder (`agentonex-portal/src/components/org-admin/CustomRoleModal.tsx`, `src/lib/org-admin/*`)
+- Feature tree loaded from `GET /permissions-catalog` (registry); built-in catalog used only if the server is unreachable.
+- "Layer Access" no longer grants anything (it used to grant full CRUDX on the whole layer). Turning it off clears the layer.
+- Tri-state (all / partial / none) checkbox per feature group; per-row All / Some / Set.
+- Non-CRUDX actions a subdomain declares (approve, export, clone, ...) are listed and grantable.
+- Resource pickers come from the resource types each registered subdomain declares.
+- Layers with more than 12 features start collapsed.
+- Review step lists every granted feature and action by layer and group ("everything else is denied").

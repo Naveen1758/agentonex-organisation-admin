@@ -138,3 +138,29 @@ def test_manifest_unknown_fields_rejected() -> None:
     m = _manifest("bi", "LAYER_2")
     m["features"][0]["subfeatures"][0]["actions"][0]["grant_all"] = True
     assert client.post("/api/v1/registry/manifests", json=m, headers=TOKEN).status_code == 422
+
+
+def test_server_enforces_view_for_child_actions_and_registered_resource_types() -> None:
+    client, admin = _setup()
+    client.post("/api/v1/registry/manifests", json=_manifest("bi", "LAYER_2"), headers=TOKEN)
+
+    # Granting create without view: the server adds view (nobody can change what they cannot open).
+    res = client.post("/api/v1/org-admin/roles", headers=admin,
+                      json={"name": "Creator Only", "permissions": ["bi_project:create"]})
+    assert res.status_code == 201
+    assert set(res.json()["role"]["permissions"]) == {"bi_project:create", "bi_project:read"}
+
+    patched = client.patch("/api/v1/org-admin/roles/Creator Only", headers=admin,
+                           json={"permissions": ["bi_project:create"]})
+    assert set(patched.json()["role"]["permissions"]) == {"bi_project:create", "bi_project:read"}
+
+    # Resource scopes may only name resource types the registered layer declares.
+    bad = client.post("/api/v1/org-admin/roles", headers=admin, json={
+        "name": "Scoped Bad", "permissions": ["bi_project:read"],
+        "resource_scopes": {"LAYER_2": {"ghosts": {"mode": "SELECTED", "ids": ["g1"]}}}})
+    assert bad.status_code == 422
+    good = client.post("/api/v1/org-admin/roles", headers=admin, json={
+        "name": "Scoped Good", "permissions": ["bi_project:read"],
+        "resource_scopes": {"LAYER_2": {"projects": {"mode": "SELECTED", "ids": ["project-a", "project-b"]}}}})
+    assert good.status_code == 201
+    assert good.json()["role"]["resource_scopes"]["LAYER_2"]["projects"]["ids"] == ["project-a", "project-b"]

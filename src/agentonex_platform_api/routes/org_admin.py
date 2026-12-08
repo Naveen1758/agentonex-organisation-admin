@@ -29,7 +29,12 @@ from agentonex_platform_api.integrations.keycloak_sync import KeycloakAccountExi
 from agentonex_platform_api.integrations.langfuse_sync import sync_tenant_to_langfuse
 from agentonex_platform_api.integrations.resource_catalog import OrgResourceCatalogClient
 from agentonex_platform_api.routes.global_integrations import resolve_active_global_smtp
-from agentonex_platform_api.routes.registry import build_layer_catalog, registry_coverage
+from agentonex_platform_api.routes.registry import (
+    apply_parent_child_rules,
+    assert_resource_scopes_registered,
+    build_layer_catalog,
+    registry_coverage,
+)
 from agentonex_contracts.org_admin import (
     BulkUserRow,
     OrgCustomRoleCreate,
@@ -812,6 +817,8 @@ def create_org_custom_role(
         layer: {res: sel.model_dump() for res, sel in res_map.items()}
         for layer, res_map in payload.resource_scopes.items()
     }
+    assert_resource_scopes_registered(request, scopes_dict)
+    permissions = apply_parent_child_rules(request, payload.permissions)
     repo = getattr(request.app.state, "org_repo", None)
     if repo is not None:
         try:
@@ -819,7 +826,7 @@ def create_org_custom_role(
                 tenant_id=principal.tenant_id,
                 name=payload.name,
                 description=payload.description,
-                permissions=payload.permissions,
+                permissions=permissions,
                 allowed_layers=layers,
                 base_role=payload.base_role,
                 resource_scopes=scopes_dict,
@@ -847,7 +854,7 @@ def create_org_custom_role(
             "role": payload.name,
             "description": payload.description,
             "base_role": payload.base_role,
-            "permissions": payload.permissions,
+            "permissions": permissions,
             "layers": layers,
             "resource_scopes": scopes_dict,
             "is_system": False,
@@ -864,6 +871,7 @@ def create_org_custom_role(
             "role": role_record["role"],
             "permissions": role_record["permissions"],
             "layers": role_record["layers"],
+            "resource_scopes": role_record.get("resource_scopes") or {},
         },
     )
     return {"role": role_record, "audit_hash": audit_entry.record_hash}
@@ -899,6 +907,9 @@ def update_org_custom_role(
         if payload.resource_scopes is not None
         else None
     )
+    if scopes_dict is not None:
+        assert_resource_scopes_registered(request, scopes_dict)
+    permissions = apply_parent_child_rules(request, payload.permissions) if payload.permissions is not None else None
     # Omitted base_role keeps the current one; an explicit null clears it ("" tells the store to).
     next_base = payload.base_role
     if next_base is None and "base_role" in payload.model_fields_set:
@@ -909,7 +920,7 @@ def update_org_custom_role(
             tenant_id=principal.tenant_id,
             role_name=role_name,
             description=payload.description,
-            permissions=payload.permissions,
+            permissions=permissions,
             allowed_layers=next_layers,
             base_role=next_base,
             resource_scopes=scopes_dict,
@@ -925,8 +936,8 @@ def update_org_custom_role(
             existing["description"] = payload.description
         if next_base is not None:
             existing["base_role"] = next_base or None
-        if payload.permissions is not None:
-            existing["permissions"] = payload.permissions
+        if permissions is not None:
+            existing["permissions"] = permissions
         if next_layers is not None:
             existing["layers"] = next_layers
         if scopes_dict is not None:
@@ -938,7 +949,12 @@ def update_org_custom_role(
         actor_id=principal.user_id,
         action="ORG_ROLE_UPDATED",
         tenant_id=principal.tenant_id,
-        payload={"role": updated["role"], "permissions": updated["permissions"], "layers": updated["layers"]},
+        payload={
+            "role": updated["role"],
+            "permissions": updated["permissions"],
+            "layers": updated["layers"],
+            "resource_scopes": updated.get("resource_scopes") or {},
+        },
     )
     return {"role": updated, "audit_hash": audit_entry.record_hash}
 

@@ -10,7 +10,14 @@ from typing import Any
 from fastapi import APIRouter, Body, Depends, HTTPException, Request, status
 
 from agentonex_authz.permissions import FIVE_LAYER_CRUDX_CATALOG
-from agentonex_authz.registry import VALID_LAYER_CODES, ManifestError, manifest_permission_codes, manifest_to_layer_section, validate_manifest
+from agentonex_authz.registry import (
+    VALID_LAYER_CODES,
+    ManifestError,
+    implied_view_codes,
+    manifest_permission_codes,
+    manifest_to_layer_section,
+    validate_manifest,
+)
 from agentonex_platform_api.security.auth import (
     AuthenticatedPrincipal,
     require_internal_service,
@@ -37,6 +44,35 @@ def registry_coverage(request: Request) -> tuple[bool, frozenset[str]]:
     manifests = registered_manifests(request)
     layers = {m["subdomain"]["layer_code"] for m in manifests}
     return VALID_LAYER_CODES <= layers, manifest_permission_codes(manifests)
+
+
+def apply_parent_child_rules(request: Request, permissions: list[str]) -> list[str]:
+    """Server-side parent/child rule: any action on a subfeature also needs its view action.
+
+    The Role Builder applies the same rule, but the server is the authority, so it is enforced on every save.
+    """
+    implied = implied_view_codes(registered_manifests(request), permissions)
+    return [*permissions, *implied] if implied else list(permissions)
+
+
+def assert_resource_scopes_registered(request: Request, scopes: dict[str, dict[str, Any]]) -> None:
+    """Reject resource scopes naming resource types that a registered layer does not declare.
+
+    Layers that have not registered yet are not checked (their resource types are unknown, not invalid).
+    """
+    declared: dict[str, set[str]] = {}
+    for manifest in registered_manifests(request):
+        layer = manifest["subdomain"]["layer_code"]
+        declared.setdefault(layer, set()).update(rt["key"] for rt in manifest["resource_types"])
+    for layer, res_map in scopes.items():
+        if layer not in declared:
+            continue
+        unknown = sorted(set(res_map) - declared[layer])
+        if unknown:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"Resource types not declared by {layer}: {', '.join(unknown)}.",
+            )
 
 
 def build_layer_catalog(request: Request, licensed_layers: set[str]) -> list[dict[str, Any]]:
