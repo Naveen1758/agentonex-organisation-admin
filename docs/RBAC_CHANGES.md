@@ -136,3 +136,19 @@ Known gaps:
 - Agento does not yet send `tenant_id` for users in several orgs.
 - L1 (portal) permissions are not in the wizard.
 - A missing scope entry means `ALL`.
+
+## Phase 6 — frontend permission context (2026-12-08)
+
+The existing route gating was reused, not rebuilt. Each web app already has one permission table, `ROUTE_RULES` in `lib/permissions.ts`, which drives the sidebar, the page guard and the "View only" badge.
+
+Added:
+- **API:** `GET /auth/me` in BI and Agento now also returns `resource_scopes`, the user's merged role-builder scopes from the control plane. This is an additive field.
+- **`canOnResource(scopes, layer, type, id, action)`** in both `lib/permissions.ts` files. It is a TypeScript copy of `agentonex_authz.resource_access`, kept in step by hand; there is no shared TypeScript package.
+  - BI: available as the `useCanOnResource(type, id, action)` hook.
+  - Agento: available as `useAccess().canOnResource(...)`.
+- **Per-item buttons:**
+  - BI knowledge-base edit, archive, restore and delete are hidden when the item's scope excludes the action.
+  - Agento project edit, archive, restore and delete likewise.
+- **Consistency tests**, `test_frontend_route_codes.py` in each backend: every screen in `ROUTE_RULES` must be openable by at least one code in the registry, otherwise no custom role could open it. BI `/settings` is deliberately admin-only.
+
+The UI only follows the API; every API still enforces its own check. Revoked access disappears from the UI on the next `/auth/me` refresh, which is up to 30 seconds in Agento and at the next sign-in or refresh in BI. The API itself denies within 5 seconds.
