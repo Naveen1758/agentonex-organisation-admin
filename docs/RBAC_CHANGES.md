@@ -152,3 +152,31 @@ Added:
 - **Consistency tests**, `test_frontend_route_codes.py` in each backend: every screen in `ROUTE_RULES` must be openable by at least one code in the registry, otherwise no custom role could open it. BI `/settings` is deliberately admin-only.
 
 The UI only follows the API; every API still enforces its own check. Revoked access disappears from the UI on the next `/auth/me` refresh, which is up to 30 seconds in Agento and at the next sign-in or refresh in BI. The API itself denies within 5 seconds.
+
+## Phase 7 — scenario testing (2026-12-08)
+
+The spec's ten scenarios are in `tests/test_rbac_scenarios.py`. Each test drives the real admin APIs, then passes the `/edge/user-permissions` answer (which BI and Agento fetch) to the shared checks those services use to enforce.
+
+| # | Scenario | Result | Where it is tested |
+|---|---|---|---|
+| 1 | Admin invites a user | Pass | `test_rbac_scenarios` (invite → accept → lookup) |
+| 2 | Role limited to Business Intelligence | Pass | `allowed_layers == ["LAYER_2"]` |
+| 3 | Dashboard and Projects on; Reports and Analytics off | Pass | feature codes allowed and denied |
+| 4 | Only Project A and Project B | Pass | A editable, B read-only (`item_crudx`) |
+| 5 | Project C by direct URL or API is denied | Pass | shared check denies; BI `test_scoped_resources`; Agento `test_role_builder_resource_scope` (404) |
+| 6 | Disabled feature stops working | Pass, within 5 s | control plane: next lookup; BI `test_revocation_is_seen_once_the_cache_expires` |
+| 7 | New feature reaches the role builder | Pass | manifest v2 → catalog node → role saves with the new code |
+| 8 | Other organisation's resources are denied | Pass | no membership in org B; B's admin can't see A's user or assign A's role; BI/Agento cross-tenant tests |
+| 9 | Removing a role revokes what only it granted | Pass | permissions and project scopes go; another role's grant stays |
+| 10 | Select All, Clear All, partial, parent-child | Pass | server: child action adds its view on save; UI helpers checked against the real catalog (portal has no test runner) |
+
+Regression runs:
+- platform-api: 70 passed, 5 skipped.
+- `agentonex-authz`: 63 passed.
+- BI: 367 passed; the only new failure is the already-flaky opportunity test.
+- Agento security suite: 267 passed, no new failures.
+
+Not tested:
+- the services running together (Docker stack)
+- the UI in a browser
+- Agento's lookups for users in several organisations; it still sends no `tenant_id`, and its cache key is the email only
