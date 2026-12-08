@@ -182,7 +182,7 @@ def test_global_smtp_fallback_priority(monkeypatch: Any) -> None:
 
 def test_edge_user_permissions_resolves_role_builder() -> None:
     priv, pub = _rsa_pair()
-    app = create_app(jwt_public_key=pub, database_url="", redis_url="")
+    app = create_app(jwt_public_key=pub, database_url="", redis_url="", internal_service_token="svc-secret")
     tenant_uuid = "11111111-1111-1111-1111-111111111111"
     app.state.tenant_store["acme"] = {
         "id": tenant_uuid,
@@ -203,7 +203,7 @@ def test_edge_user_permissions_resolves_role_builder() -> None:
             "status": "ACTIVE",
         }
     }
-    client = TestClient(app)
+    client = TestClient(app, headers={"X-Internal-Token": "svc-secret"})
 
     res = client.get("/api/v1/edge/user-permissions", params={"email": "bi.custom@acme.com"})
     assert res.status_code == 200
@@ -216,3 +216,36 @@ def test_edge_user_permissions_resolves_role_builder() -> None:
     res_missing = client.get("/api/v1/edge/user-permissions", params={"email": "unknown@acme.com"})
     assert res_missing.status_code == 200
     assert res_missing.json()["found"] is False
+
+
+def test_edge_user_permissions_requires_internal_token() -> None:
+    _, pub = _rsa_pair()
+    params = {"email": "anyone@acme.com"}
+
+    secured = TestClient(create_app(jwt_public_key=pub, database_url="", redis_url="", internal_service_token="svc-secret"))
+    assert secured.get("/api/v1/edge/user-permissions", params=params).status_code == 401
+    wrong = secured.get("/api/v1/edge/user-permissions", params=params, headers={"X-Internal-Token": "nope"})
+    assert wrong.status_code == 401
+
+    # No token configured -> endpoint is closed, never open.
+    unconfigured = TestClient(create_app(jwt_public_key=pub, database_url="", redis_url="", internal_service_token=""))
+    res = unconfigured.get("/api/v1/edge/user-permissions", params=params, headers={"X-Internal-Token": ""})
+    assert res.status_code == 503
+
+
+def test_edge_user_permissions_includes_api_created_custom_role() -> None:
+    """Custom roles created through the API (keyed by "role") must contribute their permissions."""
+    _, pub = _rsa_pair()
+    app = create_app(jwt_public_key=pub, database_url="", redis_url="", internal_service_token="svc-secret")
+    tid = "22222222-2222-2222-2222-222222222222"
+    app.state.tenant_store["t"] = {"id": tid, "allowed_layers": ["LAYER_1", "LAYER_2"]}
+    app.state.org_custom_role_store[tid] = {
+        "kb reader": {"role": "KB Reader", "permissions": ["knowledge:read", "platform:write"]}
+    }
+    app.state.org_user_store[tid] = {
+        "u": {"id": "u", "email": "kb@t.io", "roles": ["KB Reader"], "allowed_layers": ["LAYER_2"]}
+    }
+    body = TestClient(app).get(
+        "/api/v1/edge/user-permissions", params={"email": "kb@t.io"}, headers={"X-Internal-Token": "svc-secret"}
+    ).json()
+    assert body["permissions"] == ["knowledge:read"]

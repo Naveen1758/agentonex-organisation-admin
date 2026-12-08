@@ -38,6 +38,7 @@ def create_app(
     redis_url: str | None = None,
     keycloak_sync: KeycloakUserSync | None = None,
     jwks_url: str = "",
+    internal_service_token: str | None = None,
 ) -> FastAPI:
     """Create and configure the Platform & Organisation Admin FastAPI application."""
     app = FastAPI(
@@ -56,6 +57,12 @@ def create_app(
 
     db_engine = create_app_engine(resolved_db_url) if resolved_db_url else None
     app.state.jwt_public_key = resolved_pem
+    # Shared secret that subdomain services present to call internal control-plane endpoints.
+    app.state.internal_service_token = (
+        internal_service_token
+        if internal_service_token is not None
+        else os.getenv("PLATFORM_INTERNAL_TOKEN", "")
+    )
     app.state.key_resolver = JwtKeyResolver(public_key_pem=resolved_pem, jwks_url=resolved_jwks_url)
     app.state.db_engine = db_engine
     app.state.org_repo = PostgresOrgAdminRepository(db_engine) if db_engine is not None else None

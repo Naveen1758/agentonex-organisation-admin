@@ -465,3 +465,21 @@ def require_layer_enabled(layer_code: str):
         return principal
 
     return _guard
+
+
+INTERNAL_TOKEN_HEADER = "X-Internal-Token"
+
+
+def require_internal_service(request: Request) -> None:
+    """Allow only subdomain services holding PLATFORM_INTERNAL_TOKEN. Fails closed when no token is configured."""
+    import hmac
+
+    expected = str(getattr(request.app.state, "internal_service_token", "") or "")
+    if not expected:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Internal service endpoint disabled: PLATFORM_INTERNAL_TOKEN is not configured.",
+        )
+    presented = request.headers.get(INTERNAL_TOKEN_HEADER, "")
+    if not presented or not hmac.compare_digest(presented.encode(), expected.encode()):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid internal service token.")

@@ -19,6 +19,7 @@ from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.datavalidation import DataValidation
 from pydantic import BaseModel, Field
 
+from agentonex_authz.custom_roles import expand_permission_wildcards, invalid_custom_role_permissions
 from agentonex_authz.mapping import ROLE_PERMISSIONS
 from agentonex_authz.permissions import FIVE_LAYER_CRUDX_CATALOG
 from agentonex_authz.roles import CanonicalRole, TENANT_ROLES
@@ -210,6 +211,18 @@ def _resolve_role_default_layers(
     if resolved:
         return resolved
     return ["LAYER_1"] if "LAYER_1" in licensed_set else licensed_layers[:1]
+
+
+def _assert_assignable_permissions(permissions: list[str] | None) -> None:
+    """Reject wildcard, platform, and unknown permission codes in custom roles (anti-escalation)."""
+    if not permissions:
+        return
+    bad = invalid_custom_role_permissions(permissions)
+    if bad:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=f"Permission codes not assignable to a custom role: {', '.join(sorted(set(bad))[:20])}",
+        )
 
 
 def _assert_layers_licensed(requested_layers: list[str], licensed_layers: list[str]) -> None:
@@ -766,6 +779,7 @@ def create_org_custom_role(
 ) -> dict[str, Any]:
     """Create a custom Studio-style role with granular permissions inside caller's tenant."""
     assert principal.tenant_id is not None
+    _assert_assignable_permissions(payload.permissions)
     profile = _get_tenant_profile(request, principal.tenant_id)
     layers = payload.allowed_layers
     if layers == ["LAYER_1"] and payload.permissions:
@@ -795,7 +809,6 @@ def create_org_custom_role(
                 request,
                 principal.tenant_id,
                 profile["name"],
-                user_passwords={email_lower: payload.password} if payload.password else None,
             )
         except Exception:  # noqa: BLE001
             pass
@@ -848,6 +861,7 @@ def update_org_custom_role(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Built-in system roles cannot be modified.",
         )
+    _assert_assignable_permissions(payload.permissions)
     profile = _get_tenant_profile(request, principal.tenant_id)
     next_layers = payload.allowed_layers
     if next_layers is not None:
@@ -987,7 +1001,8 @@ def duplicate_org_role(
         name=payload.new_name,
         description=payload.description if payload.description is not None else f"Copy of {source['role']}: {source.get('description', '')}".strip()[:255],
         base_role=source["role"] if source.get("is_system") else source.get("base_role"),
-        permissions=list(source.get("permissions") or []),
+        # Built-in roles may hold wildcards; a custom copy gets the concrete codes they cover.
+        permissions=expand_permission_wildcards(source.get("permissions") or []),
         allowed_layers=list(source.get("layers") or ["LAYER_1"]),
         resource_scopes=source.get("resource_scopes") or {},
     )

@@ -8,6 +8,7 @@ from agentonex_platform_api.routes.auth_session import _resolve_company_layers
 from agentonex_platform_api.security.auth import (
     AuthenticatedPrincipal,
     require_authenticated_user,
+    require_internal_service,
     resolve_principal_permissions,
     resolve_principal_resource_scopes,
 )
@@ -103,7 +104,7 @@ def authorize_edge_request(
     }
 
 
-@router.get("/user-permissions")
+@router.get("/user-permissions", dependencies=[Depends(require_internal_service)])
 def resolve_user_permissions_for_layer_service(
     request: Request,
     email: str = Query(..., min_length=3, max_length=255),
@@ -144,10 +145,15 @@ def resolve_user_permissions_for_layer_service(
                         canon = None
                     if canon is not None:
                         perms.update(p.value for p in ROLE_PERMISSIONS.get(canon, set()))
+                role_keys = {r.lower() for r in roles}
                 for cr in custom_store.get(tid, {}).values():
-                    if str(cr.get("name", "")).lower() in {r.lower() for r in roles}:
+                    # Records created through the API are keyed by "role"; older fixtures use "name".
+                    cr_name = str(cr.get("role") or cr.get("name") or "").lower()
+                    if cr_name in role_keys:
                         for p in cr.get("permissions") or []:  # type: ignore[union-attr]
-                            perms.add(str(p))
+                            s = str(p).strip()
+                            if s and not s.startswith("platform:"):
+                                perms.add(s)
                 return {
                     "found": True,
                     "user_id": rec.get("id"),

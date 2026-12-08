@@ -579,3 +579,38 @@ def test_duplicate_role_assigned_users_and_item_crudx() -> None:
     # 4. Deleting a role while assigned must return 409 Conflict
     r_del_blocked = client.delete("/api/v1/org-admin/roles/KB Scoped Editor Copy", headers=headers)
     assert r_del_blocked.status_code == 409
+
+
+def test_custom_role_rejects_wildcards_and_duplicate_expands_them() -> None:
+    """Anti-escalation: custom roles hold only concrete codes; copying a built-in expands its wildcards."""
+    priv_pem, pub_pem = _rsa_pair()
+    client = TestClient(create_app(jwt_public_key=pub_pem))
+    super_tok = _make_jwt(priv_pem, "super-w", "jti-sw", ["SUPER_ADMIN"])
+    tid = client.post(
+        "/api/v1/admin/tenants",
+        headers={"Authorization": f"Bearer {super_tok}"},
+        json={
+            "name": "Wild Org",
+            "slug": "wild-org-roles",
+            "root_admin_name": "Wanda",
+            "root_admin_email": "wanda@wild.io",
+            "layers": {"layer_1_portal": True, "layer_2_bi": True, "layer_3_studio": True},
+        },
+    ).json()["tenant"]["id"]
+    headers = {"Authorization": f"Bearer {_make_jwt(priv_pem, 'w-1', 'jti-w1', ['TENANT_ADMIN'], tid)}"}
+
+    for bad in (["*:delete"], ["knowledge:*"], ["*:*"], ["knowledge:read", "agent:*"]):
+        res = client.post("/api/v1/org-admin/roles", headers=headers, json={"name": "Wild Role", "permissions": bad})
+        assert res.status_code == 422, bad
+
+    ok = client.post("/api/v1/org-admin/roles", headers=headers, json={"name": "Reader", "permissions": ["knowledge:read"]})
+    assert ok.status_code == 201
+    res_patch = client.patch("/api/v1/org-admin/roles/Reader", headers=headers, json={"permissions": ["knowledge:*"]})
+    assert res_patch.status_code == 422
+
+    res_dup = client.post(
+        "/api/v1/org-admin/roles/AGENT_DEVELOPER/duplicate", headers=headers, json={"new_name": "Dev Copy"}
+    )
+    assert res_dup.status_code == 201, res_dup.text
+    perms = res_dup.json()["role"]["permissions"]
+    assert perms and all("*" not in p and not p.startswith("platform:") for p in perms)
