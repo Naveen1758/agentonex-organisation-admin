@@ -107,3 +107,32 @@ with the safeguards above.
 ### Not yet done
 - BI and Agento do not pass `tenant_id` yet, so a member of several organisations is resolved to their most recent
   active membership in those services. Wiring that is part of Phase 5 (enforcement).
+
+## Phase 5 — backend resource authorization (2026-12-08)
+
+One shared check, `agentonex_authz.resource_access.resource_access_allowed`, is used by every subdomain:
+- If there is no scope entry, or the mode is `ALL`, access is allowed.
+- If the mode is `SELECTED`, the resource ID must be listed. If it isn't, the response is **404**, so the resource's existence is not revealed.
+- `item_crudx` narrows which actions are allowed on one item. An action it excludes returns **403**.
+- An unknown mode is denied.
+- Admins bypass the check.
+
+`effective.merge_resource_scopes` now keeps `item_crudx` when merging across roles. If any role grants an item without narrowing it, the narrowing is dropped.
+
+Where it is enforced:
+- **BI (LAYER_2):** `require_scoped_resources` is a router-level dependency on the routes that take these IDs:
+  - knowledge bases and KB use cases (`knowledge_base_id`)
+  - discovery sessions
+  - opportunities
+  - use cases
+- **Agento LAYER_3:** `get_project_context` calls `_enforce_role_builder_project_scope`. Every project-scoped route depends on it.
+- **Agento LAYER_5:** `GET` and `DELETE /dashboards/{id}` (the list route was already filtered).
+
+Per-org lookup: BI sends `tenant_id` (from `tenants.control_plane_tenant_id`) to `/edge/user-permissions`. The cache key is `(email, tenant_id)`.
+
+Revocation: subdomains cache control-plane permissions for at most **5 seconds**. A revoked role or suspended user loses access within that window. It is not instant; event-driven invalidation would be needed for that.
+
+Known gaps:
+- Agento does not yet send `tenant_id` for users in several orgs.
+- L1 (portal) permissions are not in the wizard.
+- A missing scope entry means `ALL`.
