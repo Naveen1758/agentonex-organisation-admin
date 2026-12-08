@@ -33,3 +33,42 @@ Control Plane enforcement (standalone mode).
   `FIVE_LAYER_CRUDX_CATALOG`. `invalid_custom_role_permissions(known_only=True)` is switched on once the
   permission registry (Phase 2) lists them.
 - Two platform-api migrations share the number `008`; renumbering lands with the Phase 2 migrations.
+
+## Phase 2 — dynamic permission registry (2026-12-08)
+
+### Model
+`subdomain -> feature -> subfeature -> actions (+ resource types)`. Stable ids: subdomain `bi`, node
+`bi.business_knowledge.knowledge`, action `view|create|edit|delete|execute|approve|configure|import|export|share|manage`
+(or a feature-specific key). Each action maps to exactly one enforced permission code, so existing checks and stored
+roles are unchanged. Schema and validation: `agentonex_authz.registry` (unknown fields, wildcards and `platform:`
+codes are rejected).
+
+### Manifests (owned by each service; update in the same change as any permission check)
+| Subdomain | Layer | File |
+|---|---|---|
+| portal | LAYER_1 | `agentonex-platform-api/src/agentonex_platform_api/permission_manifests/portal.json` |
+| observability | OBSERVABILITY | `agentonex-platform-api/src/agentonex_platform_api/permission_manifests/observability.json` |
+| bi | LAYER_2 | `agentonex-business/app/permission_manifests/bi.json` |
+| studio / execution / presentation | LAYER_3/4/5 | `Agento/apps/backend/app/permission_manifests/*.json` |
+
+Seeded from the portal's catalog (a superset of the backend copy) plus 89 codes the services enforced but no
+catalog listed. BI and Agento register theirs at startup (`agentonex_authz.registration`: background task, bounded
+retries, no-op without `PLATFORM_INTERNAL_TOKEN`). platform-api registers its own two at startup.
+
+### API changes
+| Endpoint | Change |
+|---|---|
+| `POST /api/v1/registry/manifests` | **New.** Internal token. Registers/updates a manifest; idempotent (`changed: false` when identical); audited as `PERMISSION_MANIFEST_REGISTERED`. 422 on invalid manifest |
+| `GET /api/v1/registry/manifests` | **New.** Tenant admin. Registered manifests with full feature trees |
+| `GET /api/v1/org-admin/permissions-catalog` | Now built from the registry. Each layer carries `source: "registry"` or `"legacy"` (fallback while a layer is unregistered). Modules gain `node_id`, `category`, `operations` (all actions), `resource_types` |
+| `POST/PATCH /api/v1/org-admin/roles` | Once **every** layer is registered, codes not declared by a manifest (or a built-in role) are rejected with 422 |
+| Member create/update, bulk import, invitations | Role assignment checked by the shared matrix `agentonex_authz.role_assignment` (same rules Agento's `RoleAssignmentPolicy` now delegates to) |
+
+### Database migrations
+- **platform-api** `010_permission_registry.sql`: table `permission_registry_manifests` (global; readable by any
+  role, writable only by the registration path). Rollback: `DROP TABLE IF EXISTS permission_registry_manifests;`
+- The duplicate `008_*` numbering is left as is: renaming an applied migration breaks AGENTS.md §6.
+
+### Rules
+`AGENTS.md` §4 (Agento, agentonex-business) updated: per-tenant custom roles are allowed through the Control Plane,
+with the safeguards above.

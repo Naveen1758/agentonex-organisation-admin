@@ -12,6 +12,12 @@ from agentonex_platform_api.integrations.email_sender import EmailSender
 from agentonex_platform_api.integrations.keycloak_sync import KeycloakUserSync
 from agentonex_platform_api.routes.auth_session import router as auth_session_router
 from agentonex_platform_api.routes.edge import router as edge_router
+from agentonex_platform_api.routes.registry import router as registry_router
+from agentonex_platform_api.registry.store import (
+    InMemoryManifestStore,
+    PostgresManifestStore,
+    load_own_manifests,
+)
 from agentonex_platform_api.routes.global_integrations import router as global_integrations_router
 from agentonex_platform_api.routes.org_admin import router as org_admin_router
 from agentonex_platform_api.routes.tenants import InMemoryEventBus, router as tenants_router
@@ -84,6 +90,12 @@ def create_app(
     app.state.org_usage_store = {}
     app.state.org_totp_store = {}
     app.state.global_integrations_store = {}
+    app.state.manifest_store = (
+        PostgresManifestStore(db_engine) if db_engine is not None else InMemoryManifestStore()
+    )
+    # platform-api owns the Portal (Layer 1) and Observability manifests; other subdomains register theirs.
+    for own_manifest in load_own_manifests():
+        app.state.manifest_store.upsert(own_manifest)
 
     @app.middleware("http")
     async def stamp_security_headers(request: Request, call_next):
@@ -108,6 +120,7 @@ def create_app(
     app.include_router(global_integrations_router)
     app.include_router(auth_session_router)
     app.include_router(edge_router)
+    app.include_router(registry_router)
     return app
 
 

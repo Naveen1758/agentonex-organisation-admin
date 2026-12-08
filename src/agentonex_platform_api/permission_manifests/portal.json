@@ -1,0 +1,342 @@
+{
+  "schema": "agentonex.permission-manifest/v1",
+  "version": "2026.12.08",
+  "subdomain": {
+    "code": "portal",
+    "layer_code": "LAYER_1",
+    "label": "Layer 1: Portal SPA & Governance",
+    "subtitle": "AgentoNex Portal SPA, Layer Launchpad, Staff, Roles, Org Security & Billing",
+    "badge": "L1",
+    "service": "agentonex-platform-api"
+  },
+  "resource_types": [],
+  "features": [
+    {
+      "key": "general",
+      "label": "General",
+      "subfeatures": [
+        {
+          "key": "portal",
+          "legacy_id": "l1_portal",
+          "label": "Portal Launchpad & Showcase",
+          "description": "Access Portal SPA navigation, industry showcases, and launch Layer 2-5 workspaces.",
+          "actions": [
+            {
+              "action": "view",
+              "code": "portal:read",
+              "aliases": [],
+              "description": "Browse Portal SPA & Launchpad"
+            },
+            {
+              "action": "execute",
+              "code": "portal:execute",
+              "aliases": [],
+              "description": "Launch licensed L2-L5 layer apps"
+            }
+          ],
+          "resource_types": []
+        },
+        {
+          "key": "members",
+          "legacy_id": "l1_members",
+          "label": "Members & Staff Directory",
+          "description": "Provision, inspect, edit, suspend, and bulk-import organisation members.",
+          "actions": [
+            {
+              "action": "view",
+              "code": "user:read",
+              "aliases": [],
+              "description": "View members & 5-layer clearances"
+            },
+            {
+              "action": "create",
+              "code": "user:create",
+              "aliases": [
+                "user:write"
+              ],
+              "description": "Create & invite members"
+            },
+            {
+              "action": "edit",
+              "code": "user:update",
+              "aliases": [
+                "user:write"
+              ],
+              "description": "Update member profiles & clearances"
+            },
+            {
+              "action": "delete",
+              "code": "user:delete",
+              "aliases": [],
+              "description": "Remove or deactivate members"
+            },
+            {
+              "action": "execute",
+              "code": "user:execute",
+              "aliases": [],
+              "description": "Suspend/reactivate & bulk CSV import"
+            }
+          ],
+          "resource_types": []
+        },
+        {
+          "key": "roles",
+          "legacy_id": "l1_roles",
+          "label": "Roles & Custom Permissions",
+          "description": "Author custom 5-layer CRUDX roles and assign roles to members.",
+          "actions": [
+            {
+              "action": "view",
+              "code": "role:read",
+              "aliases": [],
+              "description": "View built-in & custom role matrices"
+            },
+            {
+              "action": "create",
+              "code": "role:create",
+              "aliases": [
+                "role:write"
+              ],
+              "description": "Create custom roles"
+            },
+            {
+              "action": "edit",
+              "code": "role:update",
+              "aliases": [
+                "role:write"
+              ],
+              "description": "Edit custom role permissions"
+            },
+            {
+              "action": "delete",
+              "code": "role:delete",
+              "aliases": [],
+              "description": "Delete unused custom roles"
+            },
+            {
+              "action": "execute",
+              "code": "role:assign",
+              "aliases": [],
+              "description": "Assign/unassign roles on staff"
+            }
+          ],
+          "resource_types": []
+        },
+        {
+          "key": "dashboard",
+          "legacy_id": "l1_dashboard",
+          "label": "Org Dashboard & Cost Analytics",
+          "description": "Inspect executive KPIs, Org Health scores, and operational COGS analytics.",
+          "actions": [
+            {
+              "action": "view",
+              "code": "dashboard:read",
+              "aliases": [],
+              "description": "View executive Org Health & COGS dashboards"
+            },
+            {
+              "action": "execute",
+              "code": "dashboard:admin",
+              "aliases": [],
+              "description": "Export telemetry & executive CSV reports"
+            }
+          ],
+          "resource_types": []
+        },
+        {
+          "key": "tenant",
+          "legacy_id": "l1_tenant",
+          "label": "Org Profile, API Keys & Security",
+          "description": "Configure TOTP MFA policy, session timeout, SAML 2.0 SSO, API keys, and domains.",
+          "actions": [
+            {
+              "action": "view",
+              "code": "tenant:read",
+              "aliases": [],
+              "description": "View organisation profile & licensed layers"
+            },
+            {
+              "action": "create",
+              "code": "tenant:api_key:create",
+              "aliases": [],
+              "description": "Generate organisation API keys"
+            },
+            {
+              "action": "edit",
+              "code": "tenant:update",
+              "aliases": [
+                "tenant:write"
+              ],
+              "description": "Update organisation settings"
+            },
+            {
+              "action": "delete",
+              "code": "tenant:api_key:revoke",
+              "aliases": [],
+              "description": "Revoke organisation API keys"
+            },
+            {
+              "action": "manage",
+              "code": "tenant:security:manage",
+              "aliases": [],
+              "description": "Enforce TOTP MFA, SAML SSO & domain rules"
+            }
+          ],
+          "resource_types": []
+        },
+        {
+          "key": "integrations",
+          "legacy_id": "l1_integrations",
+          "label": "Global Integrations & Webhooks",
+          "description": "Configure global AI providers, SMTP relay, OAuth brokers, and webhooks.",
+          "actions": [
+            {
+              "action": "view",
+              "code": "integration:read",
+              "aliases": [],
+              "description": "View global integrations"
+            },
+            {
+              "action": "create",
+              "code": "integration:create",
+              "aliases": [],
+              "description": "Add global integrations & webhooks"
+            },
+            {
+              "action": "edit",
+              "code": "integration:update",
+              "aliases": [],
+              "description": "Update provider configs & SMTP"
+            },
+            {
+              "action": "delete",
+              "code": "integration:delete",
+              "aliases": [],
+              "description": "Remove global integrations"
+            },
+            {
+              "action": "execute",
+              "code": "integration:test",
+              "aliases": [],
+              "description": "Test SMTP & provider connectivity"
+            }
+          ],
+          "resource_types": []
+        },
+        {
+          "key": "billing",
+          "legacy_id": "l1_billing",
+          "label": "Usage, Quotas & Billing",
+          "description": "Inspect per-layer quota usage, operational COGS costs, and subscriptions.",
+          "actions": [
+            {
+              "action": "view",
+              "code": "billing:read",
+              "aliases": [
+                "billing:view"
+              ],
+              "description": "View usage, cost & invoices"
+            },
+            {
+              "action": "create",
+              "code": "billing:alert:create",
+              "aliases": [],
+              "description": "Create spend & token budget alerts"
+            },
+            {
+              "action": "edit",
+              "code": "billing:update",
+              "aliases": [
+                "billing:write",
+                "billing:subscription:update"
+              ],
+              "description": "Update payment & plan tier"
+            },
+            {
+              "action": "delete",
+              "code": "billing:alert:delete",
+              "aliases": [],
+              "description": "Remove spend & token alerts"
+            },
+            {
+              "action": "export",
+              "code": "billing:export",
+              "aliases": [],
+              "description": "Export billing & COGS reports"
+            }
+          ],
+          "resource_types": []
+        }
+      ]
+    },
+    {
+      "key": "advanced_capabilities",
+      "label": "Advanced Capabilities",
+      "description": "Fine-grained operations enforced by this subdomain.",
+      "subfeatures": [
+        {
+          "key": "enterprise",
+          "label": "Enterprise",
+          "description": "",
+          "actions": [
+            {
+              "action": "view",
+              "code": "enterprise:view",
+              "aliases": [],
+              "description": ""
+            }
+          ],
+          "resource_types": []
+        },
+        {
+          "key": "roles",
+          "label": "Roles",
+          "description": "",
+          "actions": [
+            {
+              "action": "delete",
+              "code": "roles:delete",
+              "aliases": [],
+              "description": ""
+            },
+            {
+              "action": "edit",
+              "code": "roles:write",
+              "aliases": [],
+              "description": ""
+            }
+          ],
+          "resource_types": []
+        },
+        {
+          "key": "tenant",
+          "label": "Tenant",
+          "description": "",
+          "actions": [
+            {
+              "action": "transfer",
+              "code": "tenant:transfer",
+              "aliases": [],
+              "description": ""
+            }
+          ],
+          "resource_types": []
+        },
+        {
+          "key": "tenant_user",
+          "label": "Tenant User",
+          "description": "",
+          "actions": [
+            {
+              "action": "create",
+              "code": "tenant:user:create",
+              "aliases": [],
+              "description": ""
+            }
+          ],
+          "resource_types": []
+        }
+      ]
+    }
+  ]
+}

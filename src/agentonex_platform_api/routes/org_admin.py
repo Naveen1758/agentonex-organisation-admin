@@ -21,12 +21,15 @@ from pydantic import BaseModel, Field
 
 from agentonex_authz.custom_roles import expand_permission_wildcards, invalid_custom_role_permissions
 from agentonex_authz.mapping import ROLE_PERMISSIONS
+from agentonex_authz.role_assignment import Denial, RoleRef, check_role_assignment
+from agentonex_authz.scopes import RoleScope
 from agentonex_authz.permissions import FIVE_LAYER_CRUDX_CATALOG
 from agentonex_authz.roles import CanonicalRole, TENANT_ROLES
 from agentonex_platform_api.integrations.keycloak_sync import KeycloakAccountExistsError
 from agentonex_platform_api.integrations.langfuse_sync import sync_tenant_to_langfuse
 from agentonex_platform_api.integrations.resource_catalog import OrgResourceCatalogClient
 from agentonex_platform_api.routes.global_integrations import resolve_active_global_smtp
+from agentonex_platform_api.routes.registry import build_layer_catalog, registry_coverage
 from agentonex_contracts.org_admin import (
     BulkUserRow,
     OrgCustomRoleCreate,
@@ -174,7 +177,13 @@ def _get_custom_roles_for_tenant(request: Request, tenant_id: str) -> list[dict[
     return list(_mem_tenant_custom_roles(request, tenant_id).values())
 
 
-def _assert_roles_exist_for_tenant(request: Request, tenant_id: str, role_names: list[str]) -> list[str]:
+def _assert_roles_exist_for_tenant(
+    request: Request,
+    tenant_id: str,
+    role_names: list[str],
+    principal: AuthenticatedPrincipal,
+) -> list[str]:
+    """Resolve role names for this organisation and authorise assigning them (shared assignment matrix)."""
     builtin_names = {r.value for r in TENANT_ROLES}
     custom_roles = {r["role"].lower(): r["role"] for r in _get_custom_roles_for_tenant(request, tenant_id)}
     missing = [r for r in role_names if r not in builtin_names and r.lower() not in custom_roles]
@@ -183,7 +192,21 @@ def _assert_roles_exist_for_tenant(request: Request, tenant_id: str, role_names:
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail=f"Unknown role(s) for this organisation: {', '.join(missing)}.",
         )
-    return [custom_roles[r.lower()] if r.lower() in custom_roles else r for r in role_names]
+    resolved = [custom_roles[r.lower()] if r.lower() in custom_roles else r for r in role_names]
+    decision = check_role_assignment(
+        requester_is_super_admin=CanonicalRole.SUPER_ADMIN in principal.roles,
+        requester_tenant_id=principal.tenant_id,
+        target_user_tenant_id=tenant_id,
+        roles=[
+            # Built-in tenant roles are shared by every organisation; custom roles belong to this one.
+            RoleRef(name=r, scope=RoleScope.TENANT.value, tenant_id=None if r in builtin_names else tenant_id)
+            for r in resolved
+        ],
+    )
+    if not decision.allowed:
+        code = status.HTTP_404_NOT_FOUND if decision.denial == Denial.CROSS_TENANT else status.HTTP_403_FORBIDDEN
+        raise HTTPException(status_code=code, detail=decision.message)
+    return resolved
 
 
 def _resolve_role_default_layers(
@@ -213,11 +236,17 @@ def _resolve_role_default_layers(
     return ["LAYER_1"] if "LAYER_1" in licensed_set else licensed_layers[:1]
 
 
-def _assert_assignable_permissions(permissions: list[str] | None) -> None:
-    """Reject wildcard, platform, and unknown permission codes in custom roles (anti-escalation)."""
+def _assert_assignable_permissions(request: Request, permissions: list[str] | None) -> None:
+    """Reject wildcard, platform, and unknown permission codes in custom roles (anti-escalation).
+
+    Known codes = every code declared by a registered subdomain manifest, plus built-in role codes. Unknown codes
+    are rejected only once every layer has registered a manifest; before that a code may belong to a
+    subdomain that has not registered yet, so only wildcard and platform codes are rejected.
+    """
     if not permissions:
         return
-    bad = invalid_custom_role_permissions(permissions)
+    complete, registry_codes = registry_coverage(request)
+    bad = invalid_custom_role_permissions(permissions, extra_known=registry_codes, known_only=complete)
     if bad:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -721,14 +750,7 @@ def get_org_permissions_catalog(
     assert principal.tenant_id is not None
     profile = _get_tenant_profile(request, principal.tenant_id)
     licensed = set(profile.get("allowed_layers", ["LAYER_1"]))
-    layers = [
-        {
-            **layer,
-            "licensed": layer["layer_code"] in licensed,
-        }
-        for layer in FIVE_LAYER_CRUDX_CATALOG
-    ]
-    return {"layers": layers}
+    return {"layers": build_layer_catalog(request, licensed)}
 
 
 @router.get("/resources-catalog")
@@ -779,7 +801,7 @@ def create_org_custom_role(
 ) -> dict[str, Any]:
     """Create a custom Studio-style role with granular permissions inside caller's tenant."""
     assert principal.tenant_id is not None
-    _assert_assignable_permissions(payload.permissions)
+    _assert_assignable_permissions(request, payload.permissions)
     profile = _get_tenant_profile(request, principal.tenant_id)
     layers = payload.allowed_layers
     if layers == ["LAYER_1"] and payload.permissions:
@@ -861,7 +883,7 @@ def update_org_custom_role(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Built-in system roles cannot be modified.",
         )
-    _assert_assignable_permissions(payload.permissions)
+    _assert_assignable_permissions(request, payload.permissions)
     profile = _get_tenant_profile(request, principal.tenant_id)
     next_layers = payload.allowed_layers
     if next_layers is not None:
@@ -1067,7 +1089,7 @@ def create_org_user(
     _assert_email_domain_allowed(email_lower, settings)
 
     # Validate everything locally before any identity-provider side effects.
-    role_names = _assert_roles_exist_for_tenant(request, principal.tenant_id, list(payload.roles))
+    role_names = _assert_roles_exist_for_tenant(request, principal.tenant_id, list(payload.roles), principal)
     _assert_not_already_member(request, principal.tenant_id, email_lower)
 
     kc_sync = _sync_keycloak_user_or_502(
@@ -1163,7 +1185,7 @@ def update_org_user(
 
     role_names = list(payload.roles) if payload.roles is not None else None
     if role_names is not None:
-        role_names = _assert_roles_exist_for_tenant(request, principal.tenant_id, role_names)
+        role_names = _assert_roles_exist_for_tenant(request, principal.tenant_id, role_names, principal)
     target_before = _find_org_user(request, principal.tenant_id, user_id)
     if _is_self(target_before, principal, user_id) and (
         payload.status == "SUSPENDED"
@@ -1384,7 +1406,7 @@ def _process_bulk_user_rows(
         layers_cell = norm.get("allowed_layers") or norm.get("layers") or ""
         try:
             roles_raw = _split_multi_cell(roles_cell) or ["VIEWER"]
-            canonical_roles = _assert_roles_exist_for_tenant(request, principal.tenant_id, roles_raw)
+            canonical_roles = _assert_roles_exist_for_tenant(request, principal.tenant_id, roles_raw, principal)
             layers_raw = (
                 _split_multi_cell(layers_cell)
                 if layers_cell
@@ -1889,7 +1911,7 @@ def create_org_invitation(
     email_lower = str(payload.email).lower()
     _assert_email_domain_allowed(email_lower, settings)
 
-    role_names = _assert_roles_exist_for_tenant(request, principal.tenant_id, list(payload.roles))
+    role_names = _assert_roles_exist_for_tenant(request, principal.tenant_id, list(payload.roles), principal)
     layers = list(payload.allowed_layers)
     if layers == ["LAYER_1"] and role_names:
         layers = _resolve_role_default_layers(request, principal.tenant_id, role_names, profile["allowed_layers"])

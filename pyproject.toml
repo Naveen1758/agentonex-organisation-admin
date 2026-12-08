@@ -22,3 +22,6 @@ dependencies = [
 [build-system]
 requires = ["setuptools>=68.0"]
 build-backend = "setuptools.build_meta"
+
+[tool.setuptools.package-data]
+agentonex_platform_api = ["permission_manifests/*.json"]

@@ -1,0 +1,104 @@
+{
+  "schema": "agentonex.permission-manifest/v1",
+  "version": "2026.12.08",
+  "subdomain": {
+    "code": "observability",
+    "layer_code": "OBSERVABILITY",
+    "label": "Observability Bridge",
+    "subtitle": "Tamper-Proof SHA-256 Audit Ledger, Runtime Traces & Telemetry Console",
+    "badge": "OBS",
+    "service": "agentonex-platform-api"
+  },
+  "resource_types": [],
+  "features": [
+    {
+      "key": "telemetry_alerts_audit",
+      "label": "Telemetry, Alerts & Audit",
+      "subfeatures": [
+        {
+          "key": "audit",
+          "legacy_id": "obs_audit",
+          "label": "Tamper-Proof Audit Logs",
+          "description": "Inspect security events, verify SHA-256 chain integrity, and export compliance logs.",
+          "actions": [
+            {
+              "action": "view",
+              "code": "audit:read",
+              "aliases": [],
+              "description": "View security & governance audit events"
+            },
+            {
+              "action": "export",
+              "code": "audit:export",
+              "aliases": [],
+              "description": "Verify SHA-256 chain & export CSV/JSON"
+            }
+          ],
+          "resource_types": []
+        },
+        {
+          "key": "traces",
+          "legacy_id": "obs_traces",
+          "label": "Runtime Traces & Telemetry",
+          "description": "Inspect LLM/step execution traces and launch the Observability Bridge console.",
+          "actions": [
+            {
+              "action": "view",
+              "code": "observability:traces:read",
+              "aliases": [
+                "execution:view_logs"
+              ],
+              "description": "View runtime spans & latency traces"
+            },
+            {
+              "action": "execute",
+              "code": "observability:console:launch",
+              "aliases": [],
+              "description": "Open tenant-scoped telemetry console"
+            }
+          ],
+          "resource_types": []
+        },
+        {
+          "key": "alerts",
+          "legacy_id": "obs_alerts",
+          "label": "Telemetry Alerts & SLO Rules",
+          "description": "Configure latency, error-rate, and token-budget SLO alert rules.",
+          "actions": [
+            {
+              "action": "view",
+              "code": "observability:alerts:read",
+              "aliases": [],
+              "description": "View active SLO alerts & thresholds"
+            },
+            {
+              "action": "create",
+              "code": "observability:alerts:create",
+              "aliases": [],
+              "description": "Create telemetry SLO alert rules"
+            },
+            {
+              "action": "edit",
+              "code": "observability:alerts:update",
+              "aliases": [],
+              "description": "Update alert rules & channels"
+            },
+            {
+              "action": "delete",
+              "code": "observability:alerts:delete",
+              "aliases": [],
+              "description": "Delete SLO alert rules"
+            },
+            {
+              "action": "execute",
+              "code": "observability:alerts:test",
+              "aliases": [],
+              "description": "Test alert notifications"
+            }
+          ],
+          "resource_types": []
+        }
+      ]
+    }
+  ]
+}
