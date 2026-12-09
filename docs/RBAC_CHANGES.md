@@ -206,3 +206,13 @@ The create/edit role dialog in the portal (`agentonex-portal`) is now one screen
 - Files: `CustomRoleModal.tsx`, new `RoleBuilderParts.tsx`, `org-admin.css` (new `rb-` styles; unused wizard styles removed).
 
 Checked: type-check, lint, production build, the helper logic against the real catalog, and screenshots of the new screen. Not tested: clicking through it in a browser.
+
+## Follow-up — role builder: one page per layer, one feature at a time (2026-12-09)
+
+Each layer is its own page (the layer list on the left). On a layer page the main features are listed (for BI: Business Knowledge, Discovery & Assessments, Use Cases ROI & Roadmaps, Skills & Execution Handoff, General). Choosing one shows only its sub-features and their permissions, each named in full from the subdomain's manifest (for example "Create KBs & upload docs", with its action and code underneath). Nothing from another layer or feature is shown on the same page.
+
+- **Select all / Clear / Reset:** for the whole layer (View only, View & edit, Select all, Clear, Reset) and for the open feature. Reset puts back what the role had when the editor opened; for a new role it clears.
+- **Limit to specific items:** an optional entry at the bottom of each layer's feature list, with its own "Reset all to All".
+- **Search** filters the feature list and the permissions.
+- **Wording:** permission names come from the manifest descriptions. Rewording one means editing that service's `permission_manifests/*.json`, not the portal.
+- Files: `CustomRoleModal.tsx`, `RoleBuilderParts.tsx` (`SubFeatureCard`), `permissions.ts` (`resetModulesTo`), `org-admin.css`.
