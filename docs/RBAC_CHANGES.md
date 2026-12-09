@@ -193,3 +193,16 @@ Fix (Agento, mirrors the BI change):
 - Tenants without a link keep the previous behaviour.
 
 Tests: `tests/security/test_control_plane_fail_closed.py` (per-organisation lookup and cache, unlinked tenant, non-member refused).
+
+## Follow-up — role builder redesign (2026-12-09)
+
+The create/edit role dialog in the portal (`agentonex-portal`) is now one screen instead of an 8-step wizard. The permission, scope and save logic is unchanged; the API contract is unchanged.
+
+- **Layout:** name, description and "Start from" (built-in role template) across the top; a layer list on the left; the chosen layer's features in the middle; a live role summary on the right. Save is always available once the role has a name and at least one permission.
+- **Actions in words:** View, Create, Edit, Delete, Run and each subdomain's own actions (Approve, Publish…) are toggle pills on the feature row. The old C/R/U/D/X letters and the hidden "expand" row are gone.
+- **Selection:** a tick box per feature and per category (all, some, none); "Set all to" View only, View & edit, Everything, Nothing; search across features and actions.
+- **Limit to specific items:** optional section per layer. Choose All or Only selected for each resource type, tick the items, and set what the role may do with each one. Warns when "Only selected" has no items.
+- **Start from a template:** the built-in role picker was in the code but not reachable; it is now on the form.
+- Files: `CustomRoleModal.tsx`, new `RoleBuilderParts.tsx`, `org-admin.css` (new `rb-` styles; unused wizard styles removed).
+
+Checked: type-check, lint, production build, the helper logic against the real catalog, and screenshots of the new screen. Not tested: clicking through it in a browser.
