@@ -180,3 +180,16 @@ Not tested:
 - the services running together (Docker stack)
 - the UI in a browser
 - Agento's lookups for users in several organisations; it still sends no `tenant_id`, and its cache key is the email only
+
+## Follow-up — Agento multi-organisation lookup (2026-12-09)
+
+Problem: Agento asked `/edge/user-permissions` by email only. For a member of several organisations the Control Plane answered with their most recent active membership, so one organisation's role could apply while working in another organisation's tenant. The cache key was the email only.
+
+Fix (Agento, mirrors the BI change):
+- **Migration `0024_tenant_cp_link`:** adds nullable, unique `tenants.control_plane_tenant_id`. Existing tenants are unchanged. **Not applied anywhere yet.** To enable the fix for a tenant, set that column to the organisation's Control Plane ID.
+- `_fetch_control_plane_permissions(email, cp_tenant_id)` sends the organisation and caches per `(email, organisation)`.
+- `get_current_user_context` records the tenant's organisation on the request. `/auth/me`, the integrations router and the approval router pass it on.
+- If the tenant is linked to an organisation and the user has memberships, but none in it, the request is refused with 403. It does not fall back to local roles or to another organisation's permissions.
+- Tenants without a link keep the previous behaviour.
+
+Tests: `tests/security/test_control_plane_fail_closed.py` (per-organisation lookup and cache, unlinked tenant, non-member refused).
