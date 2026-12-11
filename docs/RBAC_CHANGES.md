@@ -216,3 +216,9 @@ Each layer is its own page (the layer list on the left). On a layer page the mai
 - **Search** filters the feature list and the permissions.
 - **Wording:** permission names come from the manifest descriptions. Rewording one means editing that service's `permission_manifests/*.json`, not the portal.
 - Files: `CustomRoleModal.tsx`, `RoleBuilderParts.tsx` (`SubFeatureCard`), `permissions.ts` (`resetModulesTo`), `org-admin.css`.
+
+## Role builder: full-page wizard
+
+The role builder (portal) is now a full-screen wizard: role details, one page per licensed layer, then review.
+The layer list, identity row and live summary sidebar were removed; the summary is the review page. Layers the
+organisation has not licensed get no page. UI only: saved payload and APIs are unchanged.
