@@ -222,3 +222,11 @@ Each layer is its own page (the layer list on the left). On a layer page the mai
 The role builder (portal) is now a full-screen wizard: role details, one page per licensed layer, then review.
 The layer list, identity row and live summary sidebar were removed; the summary is the review page. Layers the
 organisation has not licensed get no page. UI only: saved payload and APIs are unchanged.
+
+## UI test of the role builder: fixes
+
+- Portal: a role's layers now come from the page the permission was ticked on, not from the code prefix. Layers share
+  codes (`knowledge:*`), so a Studio-only knowledge role was saved with BI access and no Studio access. Roles created
+  before this fix may carry the wrong layer: open each, check its layers and save.
+- Effective-access view: a create-only role was shown as having Edit (alias `<resource>:write`). Display only;
+  enforcement was already correct. Disabled layers now show a note instead of an action list.
