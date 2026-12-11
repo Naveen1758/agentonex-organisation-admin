@@ -230,3 +230,12 @@ organisation has not licensed get no page. UI only: saved payload and APIs are u
   before this fix may carry the wrong layer: open each, check its layers and save.
 - Effective-access view: a create-only role was shown as having Edit (alias `<resource>:write`). Display only;
   enforcement was already correct. Disabled layers now show a note instead of an action list.
+
+## Untested areas and item limits
+
+- Builder: "Start from" a built-in role with wildcard grants could not be saved; wildcards are now expanded.
+- UI/API tested: all built-in templates, duplicate, delete (refused while an invitation uses the role), invite and
+  accept, bulk import (CSV text, CSV file, xlsx).
+- Agento `core/item_scopes.py` enforces item limits for workflows, tools, skills, models, provider types and
+  environments. Its import of `app.agent` from `app.core` was replaced by a registered lookup.
+- Open: Portal (Layer 1) permissions are not grantable; admin routes require the tenant admin.
