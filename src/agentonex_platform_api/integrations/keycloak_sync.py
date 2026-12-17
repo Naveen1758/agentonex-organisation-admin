@@ -495,6 +495,7 @@ class KeycloakUserSync:
         client_secret = os.getenv("KEYCLOAK_CLIENT_SECRET", "")
         form_data: dict[str, str] = {
             "grant_type": "password",
+            "scope": "openid",  # also returns an ID token, so sign-out can skip the Keycloak confirmation page
             "client_id": resolved_client,
             "username": username,
             "password": password,

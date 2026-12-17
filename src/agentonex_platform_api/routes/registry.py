@@ -18,6 +18,7 @@ from agentonex_authz.registry import (
     manifest_to_layer_section,
     validate_manifest,
 )
+from agentonex_platform_api.secret_permissions import SECRET_LAYERS, implied_secret_view_codes, secret_module
 from agentonex_platform_api.security.auth import (
     AuthenticatedPrincipal,
     require_internal_service,
@@ -51,8 +52,26 @@ def apply_parent_child_rules(request: Request, permissions: list[str]) -> list[s
 
     The Role Builder applies the same rule, but the server is the authority, so it is enforced on every save.
     """
-    implied = implied_view_codes(registered_manifests(request), permissions)
+    implied = [
+        *implied_view_codes(registered_manifests(request), permissions),
+        *implied_secret_view_codes(permissions),
+    ]
     return [*permissions, *implied] if implied else list(permissions)
+
+
+def assert_scopes_name_their_items(scopes: dict[str, dict[str, Any]]) -> None:
+    """A "selected items only" scope must name at least one item, or the role would silently grant nothing."""
+    empty = sorted(
+        f"{layer}/{resource}"
+        for layer, res_map in scopes.items()
+        for resource, sel in res_map.items()
+        if str(sel.get("mode", "")).upper() == "SELECTED" and not sel.get("ids")
+    )
+    if empty:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=f"Pick at least one item, or choose 'All', for: {', '.join(empty)}.",
+        )
 
 
 def assert_resource_scopes_registered(request: Request, scopes: dict[str, dict[str, Any]]) -> None:
@@ -103,6 +122,9 @@ def build_layer_catalog(request: Request, licensed_layers: set[str]) -> list[dic
             legacy = next((dict(lay) for lay in FIVE_LAYER_CRUDX_CATALOG if lay["layer_code"] == layer_code), None)
             if legacy is not None:
                 layers.append({**legacy, "source": "legacy", "licensed": layer_code in licensed_layers})
+    for layer in layers:
+        if layer["layer_code"] in SECRET_LAYERS:
+            layer["modules"] = [*layer["modules"], secret_module(str(layer["layer_code"]))]
     return layers
 
 

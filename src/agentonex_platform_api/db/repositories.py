@@ -50,6 +50,8 @@ class PostgresAuditLedger:
     ) -> AuditRecord:
         role = "SUPER_ADMIN" if tenant_id is None else "TENANT_ADMIN"
         with scoped_rls_connection(self._engine, role=role, tenant_id=tenant_id) as conn:
+            # Serialise writers until commit, so two events can never share a prev_hash.
+            conn.execute(text("SELECT pg_advisory_xact_lock(hashtext('audit_ledger'))"))
             prev_row = conn.execute(
                 text("SELECT record_hash FROM audit_ledger ORDER BY id DESC LIMIT 1")
             ).fetchone()
@@ -90,7 +92,9 @@ class PostgresAuditLedger:
             created_at=created_at,
         )
 
-    def list_for_tenant(self, tenant_id: str, action: str | None = None) -> list[dict[str, Any]]:
+    def list_for_tenant(
+        self, tenant_id: str, action: str | None = None, limit: int | None = None, action_prefix: str | None = None
+    ) -> list[dict[str, Any]]:
         with scoped_rls_connection(self._engine, role="TENANT_ADMIN", tenant_id=tenant_id) as conn:
             query = (
                 "SELECT id, tenant_id::text, actor_id, action, payload_json, prev_hash, record_hash, created_at "
@@ -100,7 +104,13 @@ class PostgresAuditLedger:
             if action:
                 query += "AND action = :action "
                 params["action"] = action
+            if action_prefix:
+                query += "AND action LIKE :prefix "
+                params["prefix"] = action_prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
             query += "ORDER BY id DESC"
+            if limit:
+                query += " LIMIT :limit"
+                params["limit"] = int(limit)
             rows = conn.execute(text(query), params).mappings()
             return [
                 {
@@ -636,7 +646,7 @@ class PostgresOrgAdminRepository:
             rows = conn.execute(
                 text(
                     "SELECT id::text, tenant_id::text, name, description, base_role, permissions, "
-                    "allowed_layers, resource_scopes, created_at, updated_at "
+                    "allowed_layers, resource_scopes, created_at, updated_at, is_override, is_hidden "
                     "FROM tenant_custom_roles ORDER BY created_at DESC"
                 )
             ).mappings()
@@ -650,6 +660,8 @@ class PostgresOrgAdminRepository:
                     "layers": list(r["allowed_layers"]),
                     "resource_scopes": dict(r["resource_scopes"] or {}),
                     "is_system": False,
+                    "is_override": bool(r["is_override"]),
+                    "is_hidden": bool(r["is_hidden"]),
                     "created_at": r["created_at"].astimezone(timezone.utc).isoformat(),
                     "updated_at": r["updated_at"].astimezone(timezone.utc).isoformat(),
                 }
@@ -665,8 +677,14 @@ class PostgresOrgAdminRepository:
         allowed_layers: list[str],
         base_role: str | None = None,
         resource_scopes: dict[str, Any] | None = None,
+        is_override: bool = False,
+        is_hidden: bool = False,
     ) -> dict[str, Any]:
-        """Persist a new custom role under tenant RLS isolation."""
+        """Persist a new custom role under tenant RLS isolation.
+
+        ``is_override`` marks a row that edits a built-in role for this organisation only; ``is_hidden`` removes
+        that built-in role from the organisation (the row then carries no permissions).
+        """
         rid = str(uuid.uuid4())
         scopes_payload = dict(resource_scopes or {})
         with scoped_rls_connection(self._engine, role="TENANT_ADMIN", tenant_id=tenant_id) as conn:
@@ -680,8 +698,8 @@ class PostgresOrgAdminRepository:
             row = conn.execute(
                 text(
                     "INSERT INTO tenant_custom_roles "
-                    "(id, tenant_id, name, description, base_role, permissions, allowed_layers, resource_scopes) "
-                    "VALUES (CAST(:rid AS uuid), CAST(:tid AS uuid), :name, :desc, :base_role, :perms, :layers, CAST(:scopes AS jsonb)) "
+                    "(id, tenant_id, name, description, base_role, permissions, allowed_layers, resource_scopes, is_override, is_hidden) "
+                    "VALUES (CAST(:rid AS uuid), CAST(:tid AS uuid), :name, :desc, :base_role, :perms, :layers, CAST(:scopes AS jsonb), :ovr, :hid) "
                     "RETURNING created_at, updated_at"
                 ),
                 {
@@ -693,6 +711,8 @@ class PostgresOrgAdminRepository:
                     "perms": permissions,
                     "layers": allowed_layers,
                     "scopes": json.dumps(scopes_payload),
+                    "ovr": is_override,
+                    "hid": is_hidden,
                 },
             ).one()
             return {
@@ -704,6 +724,8 @@ class PostgresOrgAdminRepository:
                 "layers": list(allowed_layers),
                 "resource_scopes": scopes_payload,
                 "is_system": False,
+                "is_override": is_override,
+                "is_hidden": is_hidden,
                 "created_at": row[0].astimezone(timezone.utc).isoformat(),
                 "updated_at": row[1].astimezone(timezone.utc).isoformat(),
             }
@@ -717,13 +739,14 @@ class PostgresOrgAdminRepository:
         allowed_layers: list[str] | None = None,
         base_role: str | None = None,
         resource_scopes: dict[str, Any] | None = None,
+        is_hidden: bool | None = None,
     ) -> dict[str, Any] | None:
         """Update an existing custom role inside the caller's tenant."""
         with scoped_rls_connection(self._engine, role="TENANT_ADMIN", tenant_id=tenant_id) as conn:
             existing = conn.execute(
                 text(
-                    "SELECT id::text, name, description, base_role, permissions, allowed_layers, resource_scopes, created_at "
-                    "FROM tenant_custom_roles WHERE LOWER(name) = LOWER(:name)"
+                    "SELECT id::text, name, description, base_role, permissions, allowed_layers, resource_scopes, created_at, "
+                    "is_override, is_hidden FROM tenant_custom_roles WHERE LOWER(name) = LOWER(:name)"
                 ),
                 {"name": role_name},
             ).mappings().fetchone()
@@ -735,12 +758,13 @@ class PostgresOrgAdminRepository:
             next_perms = permissions if permissions is not None else list(existing["permissions"])
             next_layers = allowed_layers if allowed_layers is not None else list(existing["allowed_layers"])
             next_scopes = dict(resource_scopes) if resource_scopes is not None else dict(existing["resource_scopes"] or {})
+            next_hidden = bool(existing["is_hidden"]) if is_hidden is None else is_hidden
 
             updated_at = conn.execute(
                 text(
                     "UPDATE tenant_custom_roles "
                     "SET description = :desc, base_role = :base_role, permissions = :perms, "
-                    "allowed_layers = :layers, resource_scopes = CAST(:scopes AS jsonb), updated_at = NOW() "
+                    "allowed_layers = :layers, resource_scopes = CAST(:scopes AS jsonb), is_hidden = :hid, updated_at = NOW() "
                     "WHERE id = CAST(:rid AS uuid) RETURNING updated_at"
                 ),
                 {
@@ -749,6 +773,7 @@ class PostgresOrgAdminRepository:
                     "perms": next_perms,
                     "layers": next_layers,
                     "scopes": json.dumps(next_scopes),
+                    "hid": next_hidden,
                     "rid": existing["id"],
                 },
             ).scalar_one()
@@ -761,6 +786,8 @@ class PostgresOrgAdminRepository:
                 "layers": next_layers,
                 "resource_scopes": next_scopes,
                 "is_system": False,
+                "is_override": bool(existing["is_override"]),
+                "is_hidden": next_hidden,
                 "created_at": existing["created_at"].astimezone(timezone.utc).isoformat(),
                 "updated_at": updated_at.astimezone(timezone.utc).isoformat(),
             }
@@ -781,8 +808,19 @@ class PostgresOrgAdminRepository:
         merged = merge_resource_scopes(raw_scopes for (raw_scopes,) in rows)
         return merged
 
-    def delete_custom_role(self, tenant_id: str, role_name: str) -> str:
-        """Delete a custom role if no users are currently assigned to it."""
+    def count_role_assignments(self, tenant_id: str, role_name: str) -> int:
+        """How many members of this organisation hold the role."""
+        with scoped_rls_connection(self._engine, role="TENANT_ADMIN", tenant_id=tenant_id) as conn:
+            return int(
+                conn.execute(
+                    text("SELECT COUNT(*) FROM user_role_assignments WHERE LOWER(role_name) = LOWER(:name)"),
+                    {"name": role_name},
+                ).scalar()
+                or 0
+            )
+
+    def delete_custom_role(self, tenant_id: str, role_name: str, *, ignore_in_use: bool = False) -> str:
+        """Delete a custom role if no users are currently assigned to it (``ignore_in_use`` for resetting a built-in)."""
         with scoped_rls_connection(self._engine, role="TENANT_ADMIN", tenant_id=tenant_id) as conn:
             existing = conn.execute(
                 text("SELECT id::text, name FROM tenant_custom_roles WHERE LOWER(name) = LOWER(:name)"),
@@ -794,7 +832,7 @@ class PostgresOrgAdminRepository:
                 text("SELECT COUNT(*) FROM user_role_assignments WHERE LOWER(role_name) = LOWER(:name)"),
                 {"name": existing["name"]},
             ).scalar() or 0
-            if int(in_use) > 0:
+            if int(in_use) > 0 and not ignore_in_use:
                 return "in_use"
             conn.execute(
                 text("DELETE FROM tenant_custom_roles WHERE id = CAST(:rid AS uuid)"),
@@ -988,6 +1026,42 @@ class PostgresOrgAdminRepository:
             if include_secret:
                 res["smtp_password"] = decrypted
             return res
+
+    def get_vault_config(self, scope_key: str, tenant_id: str | None) -> dict[str, Any] | None:
+        """The saved Vault connection for one scope, with credentials decrypted; None when never saved."""
+        role = "TENANT_ADMIN" if tenant_id else "SUPER_ADMIN"
+        with scoped_rls_connection(self._engine, role=role, tenant_id=tenant_id) as conn:
+            row = conn.execute(
+                text("SELECT config, token_enc, secret_id_enc FROM vault_settings WHERE scope_key = :k"),
+                {"k": scope_key},
+            ).mappings().fetchone()
+        if row is None:
+            return None
+        cfg = dict(row["config"] or {})
+        cfg["token"] = decrypt_secret(str(row["token_enc"] or ""))
+        cfg["secret_id"] = decrypt_secret(str(row["secret_id_enc"] or ""))
+        return cfg
+
+    def save_vault_config(self, scope_key: str, tenant_id: str | None, cfg: dict[str, Any]) -> None:
+        """Save one scope's Vault connection. Credentials are encrypted and kept out of the JSON column."""
+        public = {k: v for k, v in cfg.items() if k not in {"token", "secret_id"}}
+        role = "TENANT_ADMIN" if tenant_id else "SUPER_ADMIN"
+        with scoped_rls_connection(self._engine, role=role, tenant_id=tenant_id) as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO vault_settings (scope_key, tenant_id, config, token_enc, secret_id_enc, updated_at) "
+                    "VALUES (:k, CAST(:tid AS uuid), CAST(:cfg AS jsonb), :tok, :sid, NOW()) "
+                    "ON CONFLICT (scope_key) DO UPDATE SET config = EXCLUDED.config, token_enc = EXCLUDED.token_enc, "
+                    "secret_id_enc = EXCLUDED.secret_id_enc, updated_at = NOW()"
+                ),
+                {
+                    "k": scope_key,
+                    "tid": tenant_id,
+                    "cfg": json.dumps(public),
+                    "tok": encrypt_secret(str(cfg.get("token") or "")),
+                    "sid": encrypt_secret(str(cfg.get("secret_id") or "")),
+                },
+            )
 
     def upsert_smtp_settings(self, tenant_id: str, data: dict[str, Any]) -> dict[str, Any]:
         with scoped_rls_connection(self._engine, role="TENANT_ADMIN", tenant_id=tenant_id) as conn:
@@ -1326,6 +1400,18 @@ class PostgresOrgAdminRepository:
                 "allowed_layers": list(inv["allowed_layers"]),
             }
 
+    def reopen_invitation(self, token_hash: str) -> bool:
+        """Make an accepted invitation usable again after account setup failed, so the person can retry."""
+        with scoped_rls_connection(self._engine, role="SUPER_ADMIN") as conn:
+            res = conn.execute(
+                text(
+                    "UPDATE tenant_invitations SET status = 'PENDING', accepted_at = NULL "
+                    "WHERE token_hash = :thash AND status = 'ACCEPTED'"
+                ),
+                {"thash": token_hash},
+            )
+            return bool(res.rowcount)
+
     def get_permissions_for_roles(self, tenant_id: str, role_names: list[str]) -> list[str]:
         """Resolve union of custom role permissions defined inside a single tenant."""
         if not tenant_id or not role_names:
@@ -1548,7 +1634,9 @@ class PostgresOrgAdminRepository:
                 }
         return None
 
-    def get_user_permissions_by_email(self, email: str, tenant_id: str | None = None) -> dict[str, Any] | None:
+    def get_user_permissions_by_email(
+        self, email: str, tenant_id: str | None = None, only_role: str | None = None
+    ) -> dict[str, Any] | None:
         """Resolve authoritative Control Plane roles, allowed_layers, permissions, and resource_scopes by email.
 
         ``tenant_id`` selects one organisation for members of several; otherwise the active, most recent
@@ -1597,6 +1685,13 @@ class PostgresOrgAdminRepository:
                 {"uid": user_id},
             ).fetchall()
             roles = [str(r[0]) for r in role_rows if r[0] and str(r[0]).strip()]
+            all_roles = list(roles)
+            active_role = None
+            if only_role:
+                # The member chose to work as one of their own roles: only that role's access applies.
+                active_role = next((x for x in roles if x.strip().lower() == only_role.strip().lower()), None)
+                if active_role is not None:
+                    roles = [active_role]
 
             user_layers = {str(l) for l in (row["user_layers"] or []) if str(l).strip()}
             tenant_layers: set[str] = set()
@@ -1642,6 +1737,8 @@ class PostgresOrgAdminRepository:
                 "tenant_id": tenant_id,
                 "status": effective_status,
                 "roles": roles,
+                "all_roles": all_roles,
+                "active_role": active_role,
                 "allowed_layers": effective_layers,
                 "permissions": access["permissions"],
                 "resource_scopes": access["resource_scopes"],

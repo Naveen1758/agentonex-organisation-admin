@@ -614,3 +614,67 @@ def test_custom_role_rejects_wildcards_and_duplicate_expands_them() -> None:
     assert res_dup.status_code == 201, res_dup.text
     perms = res_dup.json()["role"]["permissions"]
     assert perms and all("*" not in p and not p.startswith("platform:") for p in perms)
+
+
+def test_duplicating_a_role_under_a_reserved_name_is_a_clean_422_not_a_server_error() -> None:
+    from test_effective_permissions import _setup
+    _, client, _, _, admin_a, _ = _setup()
+    assert client.post("/api/v1/org-admin/roles", headers=admin_a, json={"name": "Source Role", "permissions": ["project:read"], "allowed_layers": ["LAYER_2"]}).status_code == 201
+    res = client.post("/api/v1/org-admin/roles/Source Role/duplicate", headers=admin_a, json={"new_name": "TENANT_ADMIN"})
+    assert res.status_code == 422 and "reserved" in str(res.json()["detail"]).lower()
+
+
+def test_a_selected_scope_with_no_items_and_unknown_codes_are_refused() -> None:
+    from test_effective_permissions import _setup
+    _, client, _, _, admin_a, _ = _setup()
+    post = lambda **kw: client.post("/api/v1/org-admin/roles", headers=admin_a, json={"permissions": ["project:read"], "allowed_layers": ["LAYER_2"], **kw})
+    empty = post(name="Empty Sel", resource_scopes={"LAYER_2": {"projects": {"mode": "SELECTED", "ids": []}}})
+    assert empty.status_code == 422 and "at least one item" in str(empty.json()["detail"])
+    assert post(name="Some Sel", resource_scopes={"LAYER_2": {"projects": {"mode": "SELECTED", "ids": ["p1"]}}}).status_code == 201
+    typo = post(name="Typo Role", permissions=["porject:update"])
+    assert typo.status_code == 422 and "porject:update" in str(typo.json()["detail"])
+
+
+def test_split_role_by_layer_keeps_original_and_makes_one_role_per_layer(monkeypatch) -> None:
+    monkeypatch.delenv("ALLOW_MULTI_LAYER_CUSTOM_ROLES", raising=False)
+    priv_pem, pub_pem = _rsa_pair()
+    client = TestClient(create_app(jwt_public_key=pub_pem))
+    super_tok = _make_jwt(priv_pem, "super-1", "jti-s9", ["SUPER_ADMIN"])
+    res = client.post(
+        "/api/v1/admin/tenants",
+        headers={"Authorization": f"Bearer {super_tok}"},
+        json={
+            "name": "Split Org", "slug": "split-org-roles", "root_admin_name": "Sam", "root_admin_email": "sam@split.io",
+            "layers": {"layer_1_portal": True, "layer_2_bi": True, "layer_3_studio": True, "layer_4_execution": True,
+                       "layer_5_presentation": True, "observability_enabled": True},
+        },
+    )
+    assert res.status_code == 201
+    tid = res.json()["tenant"]["id"]
+    h = {"Authorization": f"Bearer {_make_jwt(priv_pem, 's-1', 'jti-s91', ['TENANT_ADMIN'], tid)}"}
+
+    split = client.post("/api/v1/org-admin/roles/AGENT_DEVELOPER/split-by-layer", headers=h)
+    assert split.status_code == 201, split.text
+    body = split.json()
+    assert body["source"] == "AGENT_DEVELOPER"
+    assert body["created"], body
+    roles = {r["role"]: r for r in client.get("/api/v1/org-admin/roles", headers=h).json()["items"]}
+    assert "AGENT_DEVELOPER" in roles and roles["AGENT_DEVELOPER"]["is_system"] is True  # the original stays
+    original_perms = set(roles["AGENT_DEVELOPER"]["editable_permissions"])
+    union: set[str] = set()
+    for made in body["created"]:
+        r = roles[made["role"]]
+        assert r["is_system"] is False
+        assert r["layers"] == [made["layer"]]  # exactly one layer each
+        assert set(r["permissions"]) <= original_perms  # never more than the original
+        union |= set(r["permissions"])
+    assert union  # something was carried over
+
+    again = client.post("/api/v1/org-admin/roles/AGENT_DEVELOPER/split-by-layer", headers=h).json()
+    assert again["created"] == [] and again["skipped"]  # nothing is created twice
+
+    assert client.post("/api/v1/org-admin/roles/NO_SUCH_ROLE/split-by-layer", headers=h).status_code == 404
+    single = body["created"][0]["role"]
+    assert client.post(f"/api/v1/org-admin/roles/{single}/split-by-layer", headers=h).status_code == 409
+    member = {"Authorization": f"Bearer {_make_jwt(priv_pem, 'v-1', 'jti-s92', ['VIEWER'], tid)}"}
+    assert client.post("/api/v1/org-admin/roles/AGENT_DEVELOPER/split-by-layer", headers=member).status_code == 403

@@ -291,3 +291,77 @@ def test_admin_initial_password_invite_excludes_password_from_mail_and_multi_org
     assert sw_b.json()["tenant_id"] == org_b_id
     assert sw_b.json()["roles"] == ["VIEWER"]
     assert "business_case:*" not in sw_b.json()["permissions"]
+
+
+def _org_with_admin(client: TestClient, priv_pem: str, slug: str) -> tuple[str, dict[str, str]]:
+    super_tok = _make_jwt(priv_pem, "super-1", f"jti-s-{slug}", ["SUPER_ADMIN"])
+    org_id = client.post(
+        "/api/v1/admin/tenants",
+        headers={"Authorization": f"Bearer {super_tok}"},
+        json={
+            "name": f"Org {slug}",
+            "slug": slug,
+            "root_admin_name": "Root Admin",
+            "root_admin_email": f"root@{slug}.io",
+            "layers": {"layer_1_portal": True, "layer_2_bi": True, "layer_5_presentation": True},
+        },
+    ).json()["tenant"]["id"]
+    admin = {"Authorization": f"Bearer {_make_jwt(priv_pem, f'{slug}-adm', f'jti-a-{slug}', ['TENANT_ADMIN'], org_id)}"}
+    return org_id, admin
+
+
+def _invite(client: TestClient, admin: dict[str, str], email: str) -> str:
+    res = client.post(
+        "/api/v1/org-admin/invitations",
+        headers=admin,
+        json={"email": email, "roles": ["VIEWER"], "allowed_layers": ["LAYER_1"], "send_email": False},
+    )
+    assert res.status_code == 201
+    return res.json()["invite_url"].split("token=")[-1]
+
+
+def test_failed_account_setup_does_not_burn_the_invitation() -> None:
+    priv_pem, pub_pem = _rsa_pair()
+    app = create_app(jwt_public_key=pub_pem)
+    client = TestClient(app)
+    _, admin = _org_with_admin(client, priv_pem, "retry-org")
+    token = _invite(client, admin, "retry@retry-org.io")
+
+    real = app.state.keycloak_sync.set_user_password
+
+    def _boom(*_a: Any, **_k: Any) -> dict[str, Any]:
+        raise RuntimeError("identity provider down")
+
+    app.state.keycloak_sync.set_user_password = _boom
+    body = {"token": token, "first_name": "Re", "last_name": "Try", "new_password": "RetryPass#2026"}
+    assert client.post("/api/v1/auth/invitations/accept", json=body).status_code == 502
+    assert client.get(f"/api/v1/auth/invitations/verify?token={token}").json()["valid"] is True
+
+    app.state.keycloak_sync.set_user_password = real
+    assert client.post("/api/v1/auth/invitations/accept", json=body).status_code == 200
+
+
+def test_accepting_an_invitation_never_skips_the_organisation_mfa_step() -> None:
+    priv_pem, pub_pem = _rsa_pair()
+    app = create_app(jwt_public_key=pub_pem)
+    client = TestClient(app)
+    org_id, admin = _org_with_admin(client, priv_pem, "mfa-org")
+    sync = app.state.keycloak_sync
+    sync.enabled = True
+    sync.set_user_password = lambda **_k: {"status": "ok", "keycloak_user_id": "kc-new"}
+    sync.find_user = lambda _email: None
+    sync.authenticate_oidc = lambda **_k: {
+        "access_token": _make_jwt(priv_pem, "kc-new", "jti-new", ["VIEWER"], org_id)
+    }
+
+    plain = _invite(client, admin, "plain@mfa-org.io")
+    ok = client.post("/api/v1/auth/invitations/accept", json={"token": plain, "new_password": "PlainPass#2026"})
+    assert ok.status_code == 200 and ok.json()["signed_in"] is True
+
+    assert client.patch("/api/v1/org-admin/settings", headers=admin, json={"enforce_totp_mfa": True}).status_code == 200
+    strict = _invite(client, admin, "strict@mfa-org.io")
+    res = client.post("/api/v1/auth/invitations/accept", json={"token": strict, "new_password": "StrictPass#2026"})
+    assert res.status_code == 200
+    assert res.json()["accepted"] is True
+    assert res.json()["signed_in"] is False
+    assert res.json()["mfa_required"] is True

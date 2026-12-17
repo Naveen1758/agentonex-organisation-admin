@@ -449,17 +449,25 @@ def test_bulk_template_xlsx_role_dropdown_and_auto_upload(rsa_keypair) -> None:
     wb = load_workbook(io.BytesIO(res_tpl.content))
     ws_members = wb["Members"]
     ws_ref = wb["Roles_Reference"]
-    assert [ws_members.cell(3, c).value for c in range(1, 6)] == [
+    assert [ws_members.cell(3, c).value for c in range(1, 5)] == [
         "email",
         "first_name",
         "last_name",
         "roles",
-        "allowed_layers",
     ]
     ref_roles = [ws_ref.cell(r, 1).value for r in range(4, ws_ref.max_row + 1) if ws_ref.cell(r, 1).value]
     assert "Finance Approver" in ref_roles
     assert "VIEWER" in ref_roles
     assert "Other Org Role" not in ref_roles
+
+    # The reference shows what each role allows and whether this admin may assign it.
+    assert [ws_ref.cell(3, c).value for c in (7, 8)] == ["Permissions", "You can assign"]
+    finance_row = next(r for r in range(4, ws_ref.max_row + 1) if ws_ref.cell(r, 1).value == "Finance Approver")
+    assert ws_ref.cell(finance_row, 7).value > 0 and ws_ref.cell(finance_row, 8).value == "Yes"
+    ws_perm = wb["Role_Permissions"]
+    perm_pairs = {(ws_perm.cell(r, 1).value, ws_perm.cell(r, 3).value) for r in range(4, ws_perm.max_row + 1)}
+    assert any(role == "Finance Approver" for role, _ in perm_pairs)
+    assert not any(role == "Other Org Role" for role, _ in perm_pairs)
 
     dvs = list(ws_members.data_validations.dataValidation)
     assert any(
@@ -708,3 +716,35 @@ def test_create_user_with_password_and_keycloak_502_handling(rsa_keypair) -> Non
     )
     assert res_inv.status_code == 502
     assert "Identity provider user sync failed" in res_inv.json()["detail"]
+
+
+def test_failed_sign_in_is_audited_without_the_password(monkeypatch):
+    from agentonex_platform_api.main import create_app
+
+    app = create_app()
+    app.state.org_user_store = {"tenant-a": {"u1": {"email": "ann@example.com"}}}
+
+    def reject(**_):
+        raise PermissionError("Invalid username or password.")
+
+    monkeypatch.setattr(app.state.keycloak_sync, "authenticate_oidc", reject)
+    res = TestClient(app).post("/api/v1/auth/oidc/login", json={"username": "ann@example.com", "password": "hunter2-wrong"})
+    assert res.status_code == 401
+    record = app.state.audit_ledger.records[-1]
+    assert (record.action, record.tenant_id) == ("AUTH_LOGIN_FAILED", "tenant-a")
+    assert "hunter2-wrong" not in str(record.payload)
+
+
+def test_wrong_mfa_code_is_audited():
+    from types import SimpleNamespace
+
+    from agentonex_platform_api.main import create_app
+    from agentonex_platform_api.routes.auth_session import _check_tenant_totp_policy
+    from fastapi import HTTPException
+
+    app = create_app()
+    app.state.org_totp_store[("tenant-a", "u1")] = {"totp_secret": "JBSWY3DPEHPK3PXP", "enrolled": True}
+    with pytest.raises(HTTPException):
+        _check_tenant_totp_policy(SimpleNamespace(app=app), "tenant-a", "u1", "abcdef", "ann@example.com")
+    record = app.state.audit_ledger.records[-1]
+    assert (record.action, record.tenant_id, record.actor_id) == ("AUTH_MFA_FAILED", "tenant-a", "u1")

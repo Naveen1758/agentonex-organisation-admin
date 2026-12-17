@@ -18,6 +18,15 @@ _DEFAULT_MODEL_CATALOG: list[dict[str, str]] = [
 ]
 
 
+# Layer 2 AI model providers; ids match the {provider} path segment of the BI /ai-models API.
+_BI_AI_PROVIDERS: list[dict[str, str]] = [
+    {"id": "openai", "name": "OpenAI", "description": "GPT models"},
+    {"id": "gemini", "name": "Google Gemini", "description": "Gemini models"},
+    {"id": "anthropic", "name": "Anthropic", "description": "Claude models"},
+    {"id": "custom", "name": "Other (LiteLLM)", "description": "Any LiteLLM model or custom endpoint"},
+]
+
+
 def _env_url(key: str, default: str) -> str:
     return os.getenv(key, default).strip().rstrip("/")
 
@@ -128,6 +137,17 @@ class OrgResourceCatalogClient:
                     (resolved_tid,),
                 ).fetchall()
 
+                try:
+                    int_rows = conn.execute(
+                        "SELECT id::text, name, COALESCE(provider, '') "
+                        "FROM business_integration_connections WHERE tenant_id = %s "
+                        "ORDER BY name LIMIT 200",
+                        (resolved_tid,),
+                    ).fetchall()
+                except Exception:
+                    conn.rollback()
+                    int_rows = []
+
                 seen_uc: set[str] = set()
                 use_cases: list[dict[str, str]] = []
                 for rid, title, desc in [*uc_rows, *opp_rows]:
@@ -142,6 +162,9 @@ class OrgResourceCatalogClient:
                     "use_cases": use_cases,
                     "discoveries": [
                         {"id": r[0], "name": r[1], "description": str(r[2])[:140]} for r in disc_rows
+                    ],
+                    "integrations": [
+                        {"id": r[0], "name": r[1], "description": str(r[2])[:140]} for r in int_rows
                     ],
                 }
         except Exception:
@@ -185,7 +208,9 @@ class OrgResourceCatalogClient:
                     "WHERE LOWER(COALESCE(visibility, 'public')) IN ('public', 'global', 'system') "
                     "OR LOWER(COALESCE(scope, '')) IN ('global', 'system', 'public') "
                     "OR workspace_id IS NULL "
-                    "ORDER BY name LIMIT 200"
+                    "OR workspace_id IN (SELECT id FROM workspaces WHERE tenant_id = %s) "
+                    "ORDER BY name LIMIT 200",
+                    (tenant_id,),
                 ).fetchall()
                 ext_rows = conn.execute(
                     "SELECT id::text, name, COALESCE(provider_type, 'External Provider') "
@@ -193,8 +218,11 @@ class OrgResourceCatalogClient:
                     "ORDER BY name LIMIT 200"
                 ).fetchall()
                 model_rows = conn.execute(
-                    "SELECT id::text, name, COALESCE(model_type, 'LLM Model') "
-                    "FROM llm_models WHERE is_active = TRUE ORDER BY name LIMIT 200"
+                    "SELECT m.id::text, m.name, p.name FROM ai_models m "
+                    "JOIN workspace_providers p ON p.id = m.provider_id "
+                    "JOIN workspaces w ON w.id = p.workspace_id "
+                    "WHERE w.tenant_id = %s ORDER BY m.name LIMIT 200",
+                    (tenant_id,),
                 ).fetchall()
                 dash_rows = conn.execute(
                     "SELECT id::text, name, COALESCE(description, '') "
@@ -203,19 +231,13 @@ class OrgResourceCatalogClient:
                     (tenant_id,),
                 ).fetchall()
 
-                models = (
-                    [{"id": r[0], "name": r[1], "description": str(r[2])[:140]} for r in model_rows]
-                    if model_rows
-                    else list(_DEFAULT_MODEL_CATALOG)
-                )
-
                 return {
                     "projects": [{"id": r[0], "name": r[1], "description": str(r[2])[:140]} for r in proj_rows],
                     "workflows": [{"id": r[0], "name": r[1], "description": str(r[2])[:140]} for r in wf_rows],
                     "tools": [{"id": r[0], "name": r[1], "description": str(r[2])[:140]} for r in tool_rows],
                     "skills": [{"id": r[0], "name": r[1], "description": str(r[2])[:140]} for r in skill_rows],
                     "external_configs": [{"id": r[0], "name": r[1], "description": str(r[2])[:140]} for r in ext_rows],
-                    "models": models,
+                    "models": [{"id": r[0], "name": r[1], "description": str(r[2])[:140]} for r in model_rows],
                     "dashboards": [{"id": r[0], "name": r[1], "description": str(r[2])[:140]} for r in dash_rows],
                 }
         except Exception:
@@ -250,7 +272,9 @@ class OrgResourceCatalogClient:
             kbs = bi_db["knowledge_bases"]
             use_cases = bi_db["use_cases"]
             discoveries = bi_db["discoveries"]
+            bi_integrations = bi_db["integrations"]
         else:
+            bi_integrations = []
             bi_base = _env_url("BUSINESS_API_URL", "http://127.0.0.1:8002")
             kb_raw = self._fetch_json(f"{bi_base}/api/v1/business/knowledge-bases/", tenant_id)
             uc_raw = self._fetch_json(f"{bi_base}/api/v1/business/use-cases/", tenant_id) or self._fetch_json(
@@ -297,6 +321,8 @@ class OrgResourceCatalogClient:
                     "knowledge_bases": kbs,
                     "use_cases": use_cases,
                     "discoveries": discoveries,
+                    "integrations": bi_integrations,
+                    "ai_models": _BI_AI_PROVIDERS,
                 },
                 "LAYER_3": {
                     "projects": projects,

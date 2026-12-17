@@ -8,6 +8,8 @@ import json
 import os
 import re
 import secrets
+import threading
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
@@ -17,16 +19,17 @@ from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.datavalidation import DataValidation
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from agentonex_authz.effective import effective_access, granting_roles
+from agentonex_platform_api.secret_permissions import SECRET_PERMISSION_CODES
 from agentonex_authz.evaluators import check_permission_match
 from agentonex_authz.custom_roles import expand_permission_wildcards, invalid_custom_role_permissions
 from agentonex_authz.mapping import ROLE_PERMISSIONS
 from agentonex_authz.role_assignment import Denial, RoleRef, check_role_assignment
 from agentonex_authz.scopes import RoleScope
 from agentonex_authz.permissions import FIVE_LAYER_CRUDX_CATALOG
-from agentonex_authz.roles import CanonicalRole, TENANT_ROLES
+from agentonex_authz.roles import CanonicalRole, TENANT_ROLES, normalize_role
 from agentonex_platform_api.integrations.keycloak_sync import KeycloakAccountExistsError
 from agentonex_platform_api.integrations.langfuse_sync import sync_tenant_to_langfuse
 from agentonex_platform_api.integrations.resource_catalog import OrgResourceCatalogClient
@@ -34,7 +37,9 @@ from agentonex_platform_api.routes.global_integrations import resolve_active_glo
 from agentonex_platform_api.routes.registry import (
     apply_parent_child_rules,
     assert_resource_scopes_registered,
+    assert_scopes_name_their_items,
     build_layer_catalog,
+    registered_manifests,
     registry_coverage,
 )
 from agentonex_contracts.org_admin import (
@@ -49,12 +54,16 @@ from agentonex_contracts.org_admin import (
     OrgUserUpdate,
     sanitize_csv_cell,
 )
+from agentonex_platform_api.security.client_ip import client_ip
+from agentonex_platform_api.security.outbound_guard import is_blocked_host
+from agentonex_platform_api.security.app_label import app_label
 from agentonex_platform_api.security.audit import GENESIS_HASH, compute_record_hash
 from agentonex_platform_api.security.auth import (
     AuthenticatedPrincipal,
-    require_tenant_admin,
+    org_granted_permissions,
+    require_org_permission,
 )
-from agentonex_platform_api.security.passwords import hash_invite_password
+from agentonex_platform_api.security.passwords import hash_invite_password, validate_password_strength
 from agentonex_platform_api.security.secrets import decrypt_secret, encrypt_secret
 from agentonex_platform_api.security.totp import (
     build_otpauth_uri,
@@ -63,6 +72,8 @@ from agentonex_platform_api.security.totp import (
 )
 
 router = APIRouter(prefix="/api/v1/org-admin", tags=["organisation-admin"])
+
+
 
 _OBSERVABILITY_URL = os.getenv(
     "OBSERVABILITY_URL",
@@ -115,6 +126,50 @@ class TotpVerifyRequest(BaseModel):
     """6-digit Authenticator verification payload for Organisation Admin TOTP setup."""
 
     code: str = Field(..., min_length=6, max_length=8)
+
+
+class TotpDisableRequest(BaseModel):
+    """Current authenticator code, required to turn off an active authenticator."""
+
+    code: str | None = Field(default=None, min_length=6, max_length=8)
+
+
+_MFA_MAX_FAILURES = 5
+_MFA_LOCK_SECONDS = 15 * 60
+
+
+def _mfa_failures(request: Request) -> dict[tuple[str, str], list[float]]:
+    store = getattr(request.app.state, "mfa_failures", None)
+    if store is None:
+        store = {}
+        request.app.state.mfa_failures = store
+    return store
+
+
+def _mfa_guard(request: Request, principal: AuthenticatedPrincipal) -> None:
+    """Block further code guesses for a while after too many wrong ones (per admin, per organisation)."""
+    key = (str(principal.tenant_id), str(principal.user_id))
+    now = time.time()
+    recent = [t for t in _mfa_failures(request).get(key, []) if now - t < _MFA_LOCK_SECONDS]
+    _mfa_failures(request)[key] = recent
+    if len(recent) >= _MFA_MAX_FAILURES:
+        wait = max(1, int(_MFA_LOCK_SECONDS - (now - recent[0])))
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=f"Too many wrong codes. Try again in {max(1, wait // 60)} minute(s).",
+            headers={"Retry-After": str(wait)},
+        )
+
+
+def _mfa_record_failure(request: Request, principal: AuthenticatedPrincipal) -> None:
+    key = (str(principal.tenant_id), str(principal.user_id))
+    _mfa_failures(request).setdefault(key, []).append(time.time())
+    request.app.state.audit_ledger.append(
+        actor_id=principal.user_id,
+        action="AUTH_MFA_FAILED",
+        tenant_id=principal.tenant_id,
+        payload={"username": principal.email, "ip": client_ip(request), "app": app_label(request)},
+    )
 
 
 def _get_tenant_profile(request: Request, tenant_id: str) -> dict[str, Any]:
@@ -184,6 +239,151 @@ def _get_custom_roles_for_tenant(request: Request, tenant_id: str) -> list[dict[
     return list(_mem_tenant_custom_roles(request, tenant_id).values())
 
 
+def _builtin_override_rows(request: Request, tenant_id: str) -> dict[str, dict[str, Any]]:
+    """This organisation's edits of built-in roles, keyed by the built-in role name (upper case)."""
+    return {
+        str(r["role"]).upper(): r
+        for r in _get_custom_roles_for_tenant(request, tenant_id)
+        if r.get("is_override") and str(r["role"]).upper() in {x.value for x in TENANT_ROLES}
+    }
+
+
+def _store_builtin_override(
+    request: Request,
+    tenant_id: str,
+    role: str,
+    *,
+    description: str,
+    permissions: list[str],
+    layers: list[str],
+    hidden: bool,
+) -> dict[str, Any]:
+    """Create or replace this organisation's version of a built-in role (or hide it)."""
+    existing = _builtin_override_rows(request, tenant_id).get(role.upper())
+    repo = getattr(request.app.state, "org_repo", None)
+    if repo is not None:
+        if existing is not None:
+            return repo.update_custom_role(
+                tenant_id=tenant_id,
+                role_name=role,
+                description=description,
+                permissions=permissions,
+                allowed_layers=layers,
+                resource_scopes={},
+                is_hidden=hidden,
+            )
+        return repo.create_custom_role(
+            tenant_id=tenant_id,
+            name=role,
+            description=description,
+            permissions=permissions,
+            allowed_layers=layers,
+            resource_scopes={},
+            is_override=True,
+            is_hidden=hidden,
+        )
+    now_iso = datetime.now(timezone.utc).isoformat()
+    record = {
+        "id": (existing or {}).get("id") or str(uuid.uuid4()),
+        "role": role,
+        "description": description,
+        "base_role": None,
+        "permissions": permissions,
+        "layers": layers,
+        "resource_scopes": {},
+        "is_system": False,
+        "is_override": True,
+        "is_hidden": hidden,
+        "created_at": (existing or {}).get("created_at") or now_iso,
+        "updated_at": now_iso,
+    }
+    _mem_tenant_custom_roles(request, tenant_id)[role.lower()] = record
+    return record
+
+
+def _builtin_role_in_use(request: Request, principal: AuthenticatedPrincipal, role: str) -> str | None:
+    """Why a built-in role cannot be removed from the organisation, or None when nobody holds or awaits it."""
+    assert principal.tenant_id is not None
+    for inv in list_org_invitations(request=request, principal=principal)["items"]:
+        if inv.get("status") == "PENDING" and any(r.lower() == role.lower() for r in inv.get("roles", [])):
+            return "Cannot remove this role while a pending invitation uses it. Revoke the invitation first."
+    repo = getattr(request.app.state, "org_repo", None)
+    if repo is not None:
+        held = repo.count_role_assignments(principal.tenant_id, role) > 0
+    else:
+        users = _mem_tenant_users(request, principal.tenant_id).values()
+        held = any(any(r.lower() == role.lower() for r in u["roles"]) for u in users)
+    return "Cannot remove this role while it is assigned to one or more members." if held else None
+
+
+def _actor_is_org_admin(principal: AuthenticatedPrincipal) -> bool:
+    return CanonicalRole.SUPER_ADMIN in principal.roles or (
+        CanonicalRole.TENANT_ADMIN in principal.roles
+        and CanonicalRole.TENANT_ADMIN.value in {r.upper() for r in principal.raw_roles}
+    )
+
+
+def _is_admin_role_name(name: str) -> bool:
+    try:
+        return normalize_role(name) == CanonicalRole.TENANT_ADMIN
+    except ValueError:
+        return False
+
+
+def _role_permission_codes(request: Request, tenant_id: str, role_name: str) -> set[str]:
+    """Concrete permission codes a built-in or custom role grants (wildcards expanded)."""
+    custom = {r["role"].lower(): r for r in _get_custom_roles_for_tenant(request, tenant_id)}
+    rec = custom.get(role_name.lower())
+    if rec is not None:
+        return {str(p).strip().lower() for p in rec.get("permissions") or []}
+    try:
+        perms = ROLE_PERMISSIONS.get(normalize_role(role_name), set())
+    except ValueError:
+        return set()
+    codes = {p for p in perms if "*" not in p and not p.startswith("platform:")}
+    codes.update(expand_permission_wildcards([p for p in perms if "*" in p]))
+    return codes
+
+
+def _assert_actor_may_grant(
+    request: Request,
+    principal: AuthenticatedPrincipal,
+    *,
+    permissions: list[str] | None = None,
+    role_names: list[str] | None = None,
+) -> None:
+    """A member who is not an Organisation Admin can only hand out permissions they hold themselves."""
+    if _actor_is_org_admin(principal):
+        return
+    assert principal.tenant_id is not None
+    if any(_is_admin_role_name(r) for r in role_names or []):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only an Organisation Admin can assign the Organisation Admin role.",
+        )
+    wanted = {str(p).strip().lower() for p in permissions or []}
+    for role in role_names or []:
+        wanted |= _role_permission_codes(request, principal.tenant_id, role)
+    held = set(org_granted_permissions(request, principal))
+    missing = sorted(c for c in wanted if not check_permission_match(held, c))
+    if missing:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You can only grant permissions you hold yourself. Not held: " + ", ".join(missing[:12]),
+        )
+
+
+def _assert_actor_may_manage_member(principal: AuthenticatedPrincipal, record: dict[str, Any] | None) -> None:
+    """Only an Organisation Admin may change, suspend or remove another Organisation Admin."""
+    if record is None or _actor_is_org_admin(principal):
+        return
+    if any(_is_admin_role_name(str(r)) for r in record.get("roles") or []):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only an Organisation Admin can change or remove another Organisation Admin.",
+        )
+
+
 def _assert_roles_exist_for_tenant(
     request: Request,
     tenant_id: str,
@@ -199,7 +399,18 @@ def _assert_roles_exist_for_tenant(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail=f"Unknown role(s) for this organisation: {', '.join(missing)}.",
         )
+    removed = [
+        r
+        for r in role_names
+        if (_builtin_override_rows(request, tenant_id).get(r.upper()) or {}).get("is_hidden")
+    ]
+    if removed:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"Role(s) removed from this organisation: {', '.join(removed)}. Restore them in Roles & Permissions first.",
+        )
     resolved = [custom_roles[r.lower()] if r.lower() in custom_roles else r for r in role_names]
+    _assert_actor_may_grant(request, principal, role_names=resolved)
     decision = check_role_assignment(
         requester_is_super_admin=CanonicalRole.SUPER_ADMIN in principal.roles,
         requester_tenant_id=principal.tenant_id,
@@ -253,11 +464,31 @@ def _assert_assignable_permissions(request: Request, permissions: list[str] | No
     if not permissions:
         return
     complete, registry_codes = registry_coverage(request)
-    bad = invalid_custom_role_permissions(permissions, extra_known=registry_codes, known_only=complete)
+    bad = invalid_custom_role_permissions(permissions, extra_known=registry_codes | SECRET_PERMISSION_CODES, known_only=complete)
     if bad:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=f"Permission codes not assignable to a custom role: {', '.join(sorted(set(bad))[:20])}",
+        )
+
+
+def _assert_codes_known_for_layers(request: Request, permissions: list[str] | None, layers: list[str] | None) -> None:
+    """A role limited to layers that have all registered their permissions may only use codes those layers declare.
+
+    This closes the gap left by the looser check above: a typo such as "porject:update" would otherwise save a role
+    that silently does nothing. Roles that include a layer which has not registered yet are not checked here.
+    """
+    if not permissions or not layers or set(layers) <= {"LAYER_1"}:
+        return  # no layer was chosen (LAYER_1 is the default): nothing to judge the codes against
+    registered = {m["subdomain"]["layer_code"] for m in registered_manifests(request)}
+    if not set(layers) <= registered:
+        return
+    _, codes = registry_coverage(request)
+    bad = invalid_custom_role_permissions(permissions, extra_known=codes | SECRET_PERMISSION_CODES, known_only=True)
+    if bad:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=f"Permission codes that {', '.join(sorted(set(layers)))} does not offer: {', '.join(sorted(set(bad))[:20])}",
         )
 
 
@@ -302,6 +533,19 @@ def _assert_email_domain_allowed(email: str, settings: dict[str, Any]) -> None:
         )
 
 
+_NAME_BAD_CHARS = set('<>"$%&!#?][}{@)(+;:*~/\\|^=')
+
+
+def _assert_person_name_ok(*names: str | None) -> None:
+    """Refuse names the identity provider would reject, so the admin sees a clear 422, not a 502."""
+    for n in names:
+        if n and any(ch in _NAME_BAD_CHARS for ch in n.lstrip("'")):
+            raise HTTPException(
+                status_code=422,
+                detail="Names cannot contain special characters such as = + @ < > \" ( ) ; : / \\.",
+            )
+
+
 def _sync_keycloak_user_or_502(
     request: Request,
     *,
@@ -317,6 +561,7 @@ def _sync_keycloak_user_or_502(
     Organisation Admins must not be able to reset the password, rename, or re-enable an identity that
     already exists, because that identity may belong to another organisation or to the platform itself.
     """
+    _assert_person_name_ok(first_name, last_name)
     try:
         return request.app.state.keycloak_sync.upsert_user(
             email=email,
@@ -388,7 +633,7 @@ def _restore_identity_removed_by_org(request: Request, principal: AuthenticatedP
         account = find_user(email_lower)
         if account is None or account.get("enabled", True):
             return
-        removed = get_org_audit_log(request=request, action="ORG_USER_DELETED", principal=principal)["items"]
+        removed = get_org_audit_log(request=request, action="ORG_USER_DELETED", limit=None, principal=principal)["items"]
         if not any(str((e.get("payload") or {}).get("email", "")).lower() == email_lower for e in removed):
             return
         record = {"email": email_lower, "keycloak_user_id": account["id"]}
@@ -482,34 +727,51 @@ def _sync_org_langfuse_state(
     )
 
 
+_OBS_CACHE_SECONDS = 300
+
+
+def _observability_url_for(request: Request, principal: AuthenticatedPrincipal, profile: dict[str, Any]) -> str:
+    """The organisation's Observability link, without making the page wait for it.
+
+    Looking it up means a call to the Observability service, which can take seconds or time out. The answer is
+    remembered for a few minutes and refreshed in the background, so opening the console never waits on it.
+    """
+    tenant_id = str(principal.tenant_id)
+    cache: dict[str, dict[str, Any]] = request.app.state.__dict__.setdefault("obs_url_cache", {})
+    entry = cache.get(tenant_id)
+    now = time.time()
+    if entry is not None and now - entry["at"] < _OBS_CACHE_SECONDS:
+        return str(entry["url"])
+    if getattr(request.app.state, "org_repo", None) is None:
+        return _OBSERVABILITY_URL
+    if entry is None or not entry.get("running"):
+        cache[tenant_id] = {"at": entry["at"] if entry else 0.0, "url": entry["url"] if entry else _OBSERVABILITY_URL, "running": True}
+        name = profile["name"]
+        member = {"email": principal.email or "", "name": (principal.email or "Admin").split("@")[0], "roles": [r.value for r in principal.roles]}
+
+        def refresh() -> None:
+            url = cache[tenant_id]["url"]
+            try:
+                state = _sync_org_langfuse_state(request, tenant_id, name, extra_members=[member])
+                if state.get("connected") and state.get("organization", {}).get("default_project_url"):
+                    url = str(state["organization"]["default_project_url"])
+            except Exception:  # noqa: BLE001
+                pass
+            cache[tenant_id] = {"at": time.time(), "url": url, "running": False}
+
+        threading.Thread(target=refresh, daemon=True, name="obs-url-refresh").start()
+    return str(cache[tenant_id]["url"])
+
+
 @router.get("/profile")
 def get_org_profile(
     request: Request,
-    principal: AuthenticatedPrincipal = Depends(require_tenant_admin),
+    principal: AuthenticatedPrincipal = Depends(require_org_permission(console_access=True)),
 ) -> dict[str, Any]:
     """Return the organisation's 5-layer + Observability entitlements and quotas."""
     assert principal.tenant_id is not None
     profile = _get_tenant_profile(request, principal.tenant_id)
-    obs_url = _OBSERVABILITY_URL
-    repo = getattr(request.app.state, "org_repo", None)
-    if repo is not None:
-        try:
-            lf_state = _sync_org_langfuse_state(
-                request,
-                principal.tenant_id,
-                profile["name"],
-                extra_members=[
-                    {
-                        "email": principal.email or "",
-                        "name": (principal.email or "Admin").split("@")[0],
-                        "roles": [r.value for r in principal.roles],
-                    }
-                ],
-            )
-            if lf_state.get("connected") and lf_state.get("organization", {}).get("default_project_url"):
-                obs_url = str(lf_state["organization"]["default_project_url"])
-        except Exception:  # noqa: BLE001
-            pass
+    obs_url = _observability_url_for(request, principal, profile)
     return {
         "tenant_id": profile["tenant_id"],
         "name": profile["name"],
@@ -528,7 +790,7 @@ def get_org_profile(
 @router.get("/observability")
 def get_org_observability(
     request: Request,
-    principal: AuthenticatedPrincipal = Depends(require_tenant_admin),
+    principal: AuthenticatedPrincipal = Depends(require_org_permission("observability:traces:read")),
 ) -> dict[str, Any]:
     """Return auto-synced Langfuse organisation, projects, API keys, and Keycloak SSO details."""
     assert principal.tenant_id is not None
@@ -550,7 +812,7 @@ def get_org_observability(
 @router.post("/observability/sync")
 def sync_org_observability(
     request: Request,
-    principal: AuthenticatedPrincipal = Depends(require_tenant_admin),
+    principal: AuthenticatedPrincipal = Depends(require_org_permission("observability:console:launch")),
 ) -> dict[str, Any]:
     """Explicitly re-sync the organisation, projects, and Keycloak-backed users to Langfuse."""
     assert principal.tenant_id is not None
@@ -632,7 +894,7 @@ def _build_usage_history(
 def get_org_dashboard(
     request: Request,
     period_month: str | None = Query(default=None, pattern=r"^\d{4}-\d{2}$"),
-    principal: AuthenticatedPrincipal = Depends(require_tenant_admin),
+    principal: AuthenticatedPrincipal = Depends(require_org_permission("dashboard:read")),
 ) -> dict[str, Any]:
     """Return aggregated executive dashboard metrics for the Organisation Admin."""
     assert principal.tenant_id is not None
@@ -647,7 +909,7 @@ def get_org_dashboard(
     mfa_status = get_org_mfa_status(request=request, principal=principal)
     smtp_settings = _get_smtp_dict(request, tenant_id, include_secret=False)
     chain_status = verify_org_audit_chain(request=request, principal=principal)
-    recent_audit = get_org_audit_log(request=request, action=None, principal=principal)["items"][:10]
+    recent_audit = get_org_audit_log(request=request, action=None, limit=10, principal=principal)["items"][:10]
 
     rows = _build_usage_and_cost_rows(request, tenant_id, profile, month)
     history = _build_usage_history(request, tenant_id, month, rows, months=6)
@@ -751,7 +1013,7 @@ def get_org_dashboard(
 @router.get("/permissions-catalog")
 def get_org_permissions_catalog(
     request: Request,
-    principal: AuthenticatedPrincipal = Depends(require_tenant_admin),
+    principal: AuthenticatedPrincipal = Depends(require_org_permission("role:read")),
 ) -> dict[str, Any]:
     """Return the authoritative 5-Layer + Observability CRUDX permission matrix."""
     assert principal.tenant_id is not None
@@ -763,7 +1025,7 @@ def get_org_permissions_catalog(
 @router.get("/resources-catalog")
 def get_org_resources_catalog(
     request: Request,
-    principal: AuthenticatedPrincipal = Depends(require_tenant_admin),
+    principal: AuthenticatedPrincipal = Depends(require_org_permission("role:read")),
 ) -> dict[str, Any]:
     """Return selectable Layer 2-5 resources (Workflows, Projects, KBs, Use Cases, Tools) for Role Wizard."""
     assert principal.tenant_id is not None
@@ -778,14 +1040,24 @@ def get_org_resources_catalog(
 @router.get("/roles")
 def list_org_roles(
     request: Request,
-    principal: AuthenticatedPrincipal = Depends(require_tenant_admin),
+    principal: AuthenticatedPrincipal = Depends(require_org_permission("role:read")),
 ) -> dict[str, Any]:
     """Return the 8 canonical built-in tenant roles plus any custom roles created for this tenant."""
     assert principal.tenant_id is not None
     items: list[dict[str, Any]] = []
+    overrides = _builtin_override_rows(request, principal.tenant_id)
+    hidden: list[str] = []
     for role in sorted(_ROLE_METADATA.keys(), key=lambda r: r.value):
         desc, layers = _ROLE_METADATA[role]
         perms = sorted(ROLE_PERMISSIONS.get(role, set()))
+        override = overrides.get(role.value)
+        if override is not None and override.get("is_hidden"):
+            hidden.append(role.value)
+            continue
+        if override is not None:
+            desc = str(override.get("description") or desc)
+            layers = list(override.get("layers") or layers)
+            perms = sorted(override.get("permissions") or [])
         items.append(
             {
                 "role": role.value,
@@ -793,32 +1065,51 @@ def list_org_roles(
                 "layers": layers,
                 "permissions": perms,
                 "is_system": True,
+                "customized": override is not None,
+                "protected": role == CanonicalRole.TENANT_ADMIN,
+                "editable_permissions": sorted(expand_permission_wildcards(perms)),
             }
         )
-    custom_items = _get_custom_roles_for_tenant(request, principal.tenant_id)
+    custom_items = [r for r in _get_custom_roles_for_tenant(request, principal.tenant_id) if not r.get("is_override")]
     items.extend(custom_items)
-    return {"items": items, "total": len(items)}
+    return {"items": items, "total": len(items), "hidden_roles": hidden}
 
 
 @router.post("/roles", status_code=status.HTTP_201_CREATED)
 def create_org_custom_role(
     payload: OrgCustomRoleCreate,
     request: Request,
-    principal: AuthenticatedPrincipal = Depends(require_tenant_admin),
+    principal: AuthenticatedPrincipal = Depends(require_org_permission("role:create")),
 ) -> dict[str, Any]:
     """Create a custom Studio-style role with granular permissions inside caller's tenant."""
     assert principal.tenant_id is not None
+    if payload.name.strip().upper() in {r.value for r in TENANT_ROLES}:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"'{payload.name}' is a built-in role name. Edit the built-in role instead, or choose another name.",
+        )
+    if not payload.permissions and not payload.base_role:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Grant at least one permission. A role with no permissions gives its members nothing.",
+        )
     _assert_assignable_permissions(request, payload.permissions)
+    _assert_actor_may_grant(request, principal, permissions=payload.permissions)
     profile = _get_tenant_profile(request, principal.tenant_id)
     layers = payload.allowed_layers
-    if layers == ["LAYER_1"] and payload.permissions:
+    # Layers are guessed from the permission names only when the caller did not name any. A caller who asks for
+    # exactly one layer (even Portal) gets exactly that layer.
+    if "allowed_layers" not in payload.model_fields_set and payload.permissions:
         layers = _infer_layers_from_permissions(payload.permissions, profile["allowed_layers"])
+    _assert_one_layer(layers)
     _assert_layers_licensed(layers, profile["allowed_layers"])
+    _assert_codes_known_for_layers(request, payload.permissions, layers)
 
     scopes_dict = {
         layer: {res: sel.model_dump() for res, sel in res_map.items()}
         for layer, res_map in payload.resource_scopes.items()
     }
+    assert_scopes_name_their_items(scopes_dict)
     assert_resource_scopes_registered(request, scopes_dict)
     permissions = apply_parent_child_rules(request, payload.permissions)
     repo = getattr(request.app.state, "org_repo", None)
@@ -835,14 +1126,14 @@ def create_org_custom_role(
             )
         except FileExistsError as exc:
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
-        try:
-            _sync_org_langfuse_state(
-                request,
-                principal.tenant_id,
-                profile["name"],
-            )
-        except Exception:  # noqa: BLE001
-            pass
+        # Slow (seconds) and not needed for the answer: run it after the response is on its way.
+        def _bg_sync(tenant_id: str = principal.tenant_id, tenant_name: str = profile["name"]) -> None:
+            try:
+                _sync_org_langfuse_state(request, tenant_id, tenant_name)
+            except Exception:  # noqa: BLE001
+                pass
+
+        threading.Thread(target=_bg_sync, daemon=True).start()
     else:
         store = _mem_tenant_custom_roles(request, principal.tenant_id)
         if any(r["role"].lower() == payload.name.lower() for r in store.values()):
@@ -884,22 +1175,31 @@ def update_org_custom_role(
     role_name: str,
     payload: OrgCustomRoleUpdate,
     request: Request,
-    principal: AuthenticatedPrincipal = Depends(require_tenant_admin),
+    principal: AuthenticatedPrincipal = Depends(require_org_permission("role:update")),
 ) -> dict[str, Any]:
-    """Update permissions or description on a custom tenant role."""
+    """Update permissions or description on a custom tenant role, or this organisation's version of a built-in role."""
     assert principal.tenant_id is not None
     if role_name.upper() in {r.value for r in TENANT_ROLES}:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Built-in system roles cannot be modified.",
-        )
+        return _edit_builtin_role(role_name.upper(), payload, request, principal)
     _assert_assignable_permissions(request, payload.permissions)
+    _assert_actor_may_grant(request, principal, permissions=payload.permissions)
     profile = _get_tenant_profile(request, principal.tenant_id)
+    current = next(
+        (r for r in _get_custom_roles_for_tenant(request, principal.tenant_id) if str(r["role"]).lower() == role_name.lower()),
+        None,
+    )
+    current_layers = [str(l) for l in (current or {}).get("layers", [])]
     next_layers = payload.allowed_layers
     if next_layers is not None:
         _assert_layers_licensed(next_layers, profile["allowed_layers"])
     elif payload.permissions is not None:
-        next_layers = _infer_layers_from_permissions(payload.permissions, profile["allowed_layers"])
+        # A one-layer role stays in its layer; only an older multi-layer role has its layers guessed again.
+        next_layers = current_layers if len(current_layers) == 1 else _infer_layers_from_permissions(payload.permissions, profile["allowed_layers"])
+    if next_layers is not None and len(set(next_layers)) != 1:
+        # An older role that already spans several layers may be edited within those layers, never widened.
+        if not (len(current_layers) > 1 and set(next_layers) <= set(current_layers)):
+            _assert_one_layer(next_layers)
+    _assert_codes_known_for_layers(request, payload.permissions, next_layers)
 
     scopes_dict = (
         {
@@ -910,6 +1210,7 @@ def update_org_custom_role(
         else None
     )
     if scopes_dict is not None:
+        assert_scopes_name_their_items(scopes_dict)
         assert_resource_scopes_registered(request, scopes_dict)
     permissions = apply_parent_child_rules(request, payload.permissions) if payload.permissions is not None else None
     # Omitted base_role keeps the current one; an explicit null clears it ("" tells the store to).
@@ -961,19 +1262,115 @@ def update_org_custom_role(
     return {"role": updated, "audit_hash": audit_entry.record_hash}
 
 
+def _assert_builtin_editable(role: str) -> None:
+    if _is_admin_role_name(role):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="The Organisation Admin role cannot be edited or removed, so the organisation cannot lock itself out.",
+        )
+
+
+def _edit_builtin_role(
+    role: str,
+    payload: OrgCustomRoleUpdate,
+    request: Request,
+    principal: AuthenticatedPrincipal,
+) -> dict[str, Any]:
+    """Save this organisation's version of a built-in role. Other organisations keep the default."""
+    assert principal.tenant_id is not None
+    _assert_builtin_editable(role)
+    current = next((r for r in list_org_roles(request=request, principal=principal)["items"] if r["role"] == role), None)
+    if current is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Role not found or removed from this organisation.")
+    permissions = payload.permissions
+    if permissions is None:
+        permissions = expand_permission_wildcards(current["permissions"])
+    _assert_assignable_permissions(request, permissions)
+    _assert_actor_may_grant(request, principal, permissions=permissions)
+    profile = _get_tenant_profile(request, principal.tenant_id)
+    layers = payload.allowed_layers or _infer_layers_from_permissions(permissions, profile["allowed_layers"])
+    _assert_layers_licensed(layers, profile["allowed_layers"])
+    permissions = apply_parent_child_rules(request, permissions)
+    record = _store_builtin_override(
+        request,
+        principal.tenant_id,
+        role,
+        description=payload.description if payload.description is not None else str(current.get("description") or ""),
+        permissions=permissions,
+        layers=layers,
+        hidden=False,
+    )
+    audit_entry = request.app.state.audit_ledger.append(
+        actor_id=principal.user_id,
+        action="ORG_BUILTIN_ROLE_EDITED",
+        tenant_id=principal.tenant_id,
+        payload={"role": role, "permissions": permissions, "layers": layers},
+    )
+    return {"role": {**record, "is_system": True, "customized": True}, "audit_hash": audit_entry.record_hash}
+
+
+def _remove_builtin_role(role: str, request: Request, principal: AuthenticatedPrincipal) -> dict[str, Any]:
+    """Hide a built-in role in this organisation. Nobody may hold it or be invited to it."""
+    assert principal.tenant_id is not None
+    _assert_builtin_editable(role)
+    reason = _builtin_role_in_use(request, principal, role)
+    if reason:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=reason)
+    _store_builtin_override(
+        request,
+        principal.tenant_id,
+        role,
+        description="",
+        permissions=[],  # fails closed if a member still resolves to it
+        layers=["LAYER_1"],
+        hidden=True,
+    )
+    audit_entry = request.app.state.audit_ledger.append(
+        actor_id=principal.user_id,
+        action="ORG_BUILTIN_ROLE_REMOVED",
+        tenant_id=principal.tenant_id,
+        payload={"role": role},
+    )
+    return {"deleted": True, "role": role, "audit_hash": audit_entry.record_hash}
+
+
+@router.post("/roles/{role_name}/reset")
+def reset_org_builtin_role(
+    role_name: str,
+    request: Request,
+    principal: AuthenticatedPrincipal = Depends(require_org_permission("role:update")),
+) -> dict[str, Any]:
+    """Undo this organisation's edit of a built-in role, or restore a removed one, back to the default."""
+    assert principal.tenant_id is not None
+    role = role_name.upper()
+    if role not in {r.value for r in TENANT_ROLES}:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Only built-in roles can be reset.")
+    if _builtin_override_rows(request, principal.tenant_id).get(role) is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="This role is already at its default.")
+    repo = getattr(request.app.state, "org_repo", None)
+    if repo is not None:
+        repo.delete_custom_role(principal.tenant_id, role, ignore_in_use=True)
+    else:
+        _mem_tenant_custom_roles(request, principal.tenant_id).pop(role.lower(), None)
+    audit_entry = request.app.state.audit_ledger.append(
+        actor_id=principal.user_id,
+        action="ORG_BUILTIN_ROLE_RESET",
+        tenant_id=principal.tenant_id,
+        payload={"role": role},
+    )
+    return {"reset": True, "role": role, "audit_hash": audit_entry.record_hash}
+
+
 @router.delete("/roles/{role_name}")
 def delete_org_custom_role(
     role_name: str,
     request: Request,
-    principal: AuthenticatedPrincipal = Depends(require_tenant_admin),
+    principal: AuthenticatedPrincipal = Depends(require_org_permission("role:delete")),
 ) -> dict[str, Any]:
-    """Delete a custom role if not currently assigned to any member."""
+    """Delete a custom role if not currently assigned to any member; a built-in role is removed from this organisation."""
     assert principal.tenant_id is not None
     if role_name.upper() in {r.value for r in TENANT_ROLES}:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Built-in system roles cannot be deleted.",
-        )
+        return _remove_builtin_role(role_name.upper(), request, principal)
 
     # A role promised by an open invitation must not vanish before it is accepted.
     pending = list_org_invitations(request=request, principal=principal)["items"]
@@ -1029,7 +1426,7 @@ def duplicate_org_role(
     role_name: str,
     payload: OrgRoleDuplicateRequest,
     request: Request,
-    principal: AuthenticatedPrincipal = Depends(require_tenant_admin),
+    principal: AuthenticatedPrincipal = Depends(require_org_permission("role:create")),
 ) -> dict[str, Any]:
     """Clone an existing built-in or custom role into a new custom role."""
     assert principal.tenant_id is not None
@@ -1037,23 +1434,256 @@ def duplicate_org_role(
     source = next((r for r in all_roles if str(r["role"]).lower() == role_name.lower()), None)
     if source is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Source role not found.")
-    create_payload = OrgCustomRoleCreate(
-        name=payload.new_name,
-        description=payload.description if payload.description is not None else f"Copy of {source['role']}: {source.get('description', '')}".strip()[:255],
-        base_role=source["role"] if source.get("is_system") else source.get("base_role"),
-        # Built-in roles may hold wildcards; a custom copy gets the concrete codes they cover.
-        permissions=expand_permission_wildcards(source.get("permissions") or []),
-        allowed_layers=list(source.get("layers") or ["LAYER_1"]),
-        resource_scopes=source.get("resource_scopes") or {},
-    )
+    if len(source.get("layers") or []) > 1 and not _multi_layer_roles_allowed():
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This role spans several layers. Use Split by layer first, then duplicate the role of the layer you need.",
+        )
+    try:
+        create_payload = OrgCustomRoleCreate(
+            name=payload.new_name,
+            description=payload.description if payload.description is not None else f"Copy of {source['role']}: {source.get('description', '')}".strip()[:255],
+            base_role=source["role"] if source.get("is_system") else source.get("base_role"),
+            # Built-in roles may hold wildcards; a custom copy gets the concrete codes they cover.
+            permissions=expand_permission_wildcards(source.get("permissions") or []),
+            allowed_layers=list(source.get("layers") or ["LAYER_1"]),
+            resource_scopes=source.get("resource_scopes") or {},
+        )
+    except ValidationError as exc:
+        # A reserved or malformed new name is the caller's mistake: answer 422, not a server error.
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=[{"loc": ["body", "new_name"], "msg": str(e["msg"]).removeprefix("Value error, ")} for e in exc.errors()],
+        ) from exc
     return create_org_custom_role(payload=create_payload, request=request, principal=principal)
+
+
+def _multi_layer_roles_allowed() -> bool:
+    """Escape hatch for an organisation that still depends on roles spanning layers (off by default)."""
+    return os.getenv("ALLOW_MULTI_LAYER_CUSTOM_ROLES", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _assert_one_layer(layers: list[str] | None) -> None:
+    """A custom role belongs to exactly one layer."""
+    if _multi_layer_roles_allowed():
+        return
+    if layers is not None and len(set(layers)) != 1:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="A role belongs to one layer. Create one role per layer instead.",
+        )
+
+
+_LAYER_NAME_SUFFIX = {
+    "LAYER_1": "PORTAL",
+    "LAYER_2": "BI",
+    "LAYER_3": "STUDIO",
+    "LAYER_4": "ORCHESTRATOR",
+    "LAYER_5": "PRESENTATION",
+    "OBSERVABILITY": "OBSERVABILITY",
+}
+
+
+def _layer_permission_codes(request: Request, layer_code: str, licensed: set[str]) -> set[str]:
+    """Every permission code one layer offers (the role builder's own list for that layer)."""
+    for layer in build_layer_catalog(request, licensed):
+        if str(layer["layer_code"]) != layer_code:
+            continue
+        codes: set[str] = set()
+        for module in layer.get("modules", []):
+            for op in module.get("operations") or []:
+                codes.add(str(op["code"]))
+            for spec in (module.get("crudx") or {}).values():
+                codes.add(str(spec["code"]))
+        return codes
+    return set()
+
+
+def _split_role(request: Request, principal: AuthenticatedPrincipal, source: dict[str, Any], all_roles: list[dict[str, Any]]) -> dict[str, Any]:
+    """Create one custom role per layer from `source` (which must span several layers)."""
+    layers = [str(l) for l in (source.get("layers") or [])]
+    profile = _get_tenant_profile(request, principal.tenant_id)
+    licensed = set(profile.get("allowed_layers", ["LAYER_1"]))
+    granted = set(expand_permission_wildcards(source.get("permissions") or []))
+    existing = {str(r["role"]).lower() for r in all_roles}
+    scopes = source.get("resource_scopes") or {}
+    created: list[dict[str, Any]] = []
+    skipped: list[dict[str, str]] = []
+    for layer in layers:
+        suffix = _LAYER_NAME_SUFFIX.get(layer, layer)
+        new_name = f"{source['role']}_{suffix}"[:64]
+        if layer not in licensed:
+            skipped.append({"layer": layer, "reason": "Layer is not part of your organisation's plan."})
+            continue
+        perms = sorted(granted & _layer_permission_codes(request, layer, licensed))
+        if not perms:
+            skipped.append({"layer": layer, "reason": "The role grants nothing in this layer."})
+            continue
+        if new_name.lower() in existing:
+            skipped.append({"layer": layer, "reason": f"A role called {new_name} already exists."})
+            continue
+        payload = OrgCustomRoleCreate(
+            name=new_name,
+            description=f"{source['role']}: {suffix.title()} layer only"[:255],
+            base_role=source["role"] if source.get("is_system") else source.get("base_role"),
+            permissions=perms,
+            allowed_layers=[layer],
+            resource_scopes={layer: scopes[layer]} if layer in scopes else {},
+        )
+        try:
+            result = create_org_custom_role(payload=payload, request=request, principal=principal)
+        except HTTPException as exc:
+            skipped.append({"layer": layer, "reason": str(exc.detail)})
+            continue
+        existing.add(new_name.lower())
+        created.append({"role": (result.get("role") or {}).get("role", new_name), "layer": layer, "permissions": len(perms)})
+    return {"source": source["role"], "created": created, "skipped": skipped}
+
+
+@router.post("/roles/{role_name}/split-by-layer", status_code=status.HTTP_201_CREATED)
+def split_org_role_by_layer(
+    role_name: str,
+    request: Request,
+    principal: AuthenticatedPrincipal = Depends(require_org_permission("role:create")),
+) -> dict[str, Any]:
+    """Make one custom role per layer from a role that spans several layers.
+
+    The original role and every member's assignment stay exactly as they are. The new roles (for example
+    AGENT_DEVELOPER_STUDIO) hold only that layer's permissions and item limits, so together they grant what the
+    original granted. The admin moves members over when ready and may then remove the original.
+    """
+    assert principal.tenant_id is not None
+    all_roles = list_org_roles(request=request, principal=principal)["items"]
+    source = next((r for r in all_roles if str(r["role"]).lower() == role_name.lower()), None)
+    if source is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Source role not found.")
+    if len(source.get("layers") or []) < 2:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail="This role already belongs to a single layer; there is nothing to split."
+        )
+    return _split_role(request, principal, source, all_roles)
+
+
+@router.post("/roles/{role_name}/merge-split")
+def merge_org_split_roles(
+    role_name: str,
+    request: Request,
+    principal: AuthenticatedPrincipal = Depends(require_org_permission("role:delete")),
+) -> dict[str, Any]:
+    """Merge split per-layer custom roles (e.g. TENANT_ADMIN_BI, TENANT_ADMIN_STUDIO) back into `role_name`."""
+    assert principal.tenant_id is not None
+    all_roles = list_org_roles(request=request, principal=principal)["items"]
+    source = next((r for r in all_roles if str(r["role"]).lower() == role_name.lower()), None)
+    if source is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Source role not found.")
+    if source.get("is_system") is False:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Split and merge are only supported for built-in admin roles.",
+        )
+
+    canonical_source = str(source["role"])
+    prefix = f"{canonical_source}_".lower()
+    split_children = [
+        str(r["role"])
+        for r in all_roles
+        if r.get("is_system") is False
+        and str(r.get("base_role") or "").lower() == canonical_source.lower()
+        and str(r["role"]).lower().startswith(prefix)
+    ]
+    if not split_children:
+        return {"source": canonical_source, "merged": [], "reassigned_users": 0}
+
+    repo = getattr(request.app.state, "org_repo", None)
+    split_lower = {name.lower() for name in split_children}
+    reassigned_users = 0
+
+    if repo is not None:
+        for u in repo.list_users(principal.tenant_id):
+            roles = [str(r) for r in (u.get("roles") or [])]
+            if any(r.lower() in split_lower for r in roles):
+                remaining = [r for r in roles if r.lower() not in split_lower]
+                if not any(r.lower() == canonical_source.lower() for r in remaining):
+                    remaining.append(canonical_source)
+                repo.update_user(principal.tenant_id, u["id"], roles=remaining)
+                reassigned_users += 1
+        for child_name in split_children:
+            repo.delete_custom_role(principal.tenant_id, child_name, ignore_in_use=True)
+    else:
+        for u in _mem_tenant_users(request, principal.tenant_id).values():
+            roles = [str(r) for r in (u.get("roles") or [])]
+            if any(r.lower() in split_lower for r in roles):
+                remaining = [r for r in roles if r.lower() not in split_lower]
+                if not any(r.lower() == canonical_source.lower() for r in remaining):
+                    remaining.append(canonical_source)
+                u["roles"] = remaining
+                reassigned_users += 1
+        store = _mem_tenant_custom_roles(request, principal.tenant_id)
+        for child_name in split_children:
+            store.pop(child_name.lower(), None)
+
+    request.app.state.audit_ledger.append(
+        actor_id=principal.user_id,
+        action="ORG_ROLES_MERGED",
+        tenant_id=principal.tenant_id,
+        payload={"source": canonical_source, "merged": split_children, "reassigned_users": reassigned_users},
+    )
+    return {"source": canonical_source, "merged": split_children, "reassigned_users": reassigned_users}
+
+
+# The layer each default role belongs to. The organisation administrator role stays whole (it owns the account).
+_DEFAULT_ROLE_LAYER: dict[CanonicalRole, str] = {
+    CanonicalRole.BI_ANALYST: "LAYER_2",
+    CanonicalRole.BI_VALIDATOR: "LAYER_2",
+    CanonicalRole.AGENT_DEVELOPER: "LAYER_3",
+    CanonicalRole.PUBLISHER: "LAYER_4",
+    CanonicalRole.OPERATOR: "LAYER_4",
+    CanonicalRole.APPROVER: "LAYER_5",
+    CanonicalRole.VIEWER: "LAYER_1",
+}
+
+
+@router.post("/roles/one-layer-defaults")
+def make_default_roles_one_layer(
+    request: Request,
+    principal: AuthenticatedPrincipal = Depends(require_org_permission("role:update")),
+) -> dict[str, Any]:
+    """Narrow each default role to its own layer, for this organisation only.
+
+    Each role keeps only the permissions it already had in that layer and drops the layers it had besides. Other
+    organisations keep the defaults, and every role can be put back with Reset. Members keep their role names, but
+    what a role grants becomes smaller where it used to reach several layers.
+    """
+    assert principal.tenant_id is not None
+    profile = _get_tenant_profile(request, principal.tenant_id)
+    licensed = set(profile.get("allowed_layers", ["LAYER_1"]))
+    current = {r["role"]: r for r in list_org_roles(request=request, principal=principal)["items"] if r.get("is_system")}
+    changed: list[dict[str, Any]] = []
+    skipped: list[dict[str, str]] = []
+    for role, layer in _DEFAULT_ROLE_LAYER.items():
+        item = current.get(role.value)
+        if item is None:
+            skipped.append({"role": role.value, "reason": "Removed from this organisation."})
+            continue
+        if layer not in licensed:
+            skipped.append({"role": role.value, "reason": "Its layer is not part of your organisation's plan."})
+            continue
+        perms = sorted(set(expand_permission_wildcards(item.get("permissions") or [])) & _layer_permission_codes(request, layer, licensed))
+        if not perms:
+            skipped.append({"role": role.value, "reason": "It grants nothing in its layer."})
+            continue
+        if item.get("layers") == [layer] and sorted(item.get("editable_permissions") or []) == perms:
+            continue  # already done
+        _edit_builtin_role(role.value, OrgCustomRoleUpdate(permissions=perms, allowed_layers=[layer]), request, principal)
+        changed.append({"role": role.value, "layer": layer, "permissions": len(perms)})
+    return {"changed": changed, "skipped": skipped}
 
 
 @router.get("/roles/{role_name}/users")
 def list_org_role_users(
     role_name: str,
     request: Request,
-    principal: AuthenticatedPrincipal = Depends(require_tenant_admin),
+    principal: AuthenticatedPrincipal = Depends(require_org_permission("role:read", "user:read")),
 ) -> dict[str, Any]:
     """List organisation members currently assigned to the specified role."""
     assert principal.tenant_id is not None
@@ -1069,7 +1699,7 @@ def list_org_role_users(
 def list_org_users(
     request: Request,
     search: str | None = Query(default=None, max_length=120),
-    principal: AuthenticatedPrincipal = Depends(require_tenant_admin),
+    principal: AuthenticatedPrincipal = Depends(require_org_permission("user:read")),
 ) -> dict[str, Any]:
     """List users belonging exclusively to the Organisation Admin's tenant."""
     assert principal.tenant_id is not None
@@ -1095,7 +1725,7 @@ def list_org_users(
 def create_org_user(
     payload: OrgUserCreate,
     request: Request,
-    principal: AuthenticatedPrincipal = Depends(require_tenant_admin),
+    principal: AuthenticatedPrincipal = Depends(require_org_permission("user:create")),
 ) -> dict[str, Any]:
     """Create a user in PostgreSQL + optional Keycloak sync after validating role & layer gates."""
     assert principal.tenant_id is not None
@@ -1109,6 +1739,8 @@ def create_org_user(
     # Validate everything locally before any identity-provider side effects.
     role_names = _assert_roles_exist_for_tenant(request, principal.tenant_id, list(payload.roles), principal)
     _assert_not_already_member(request, principal.tenant_id, email_lower)
+    if payload.password:
+        validate_password_strength(payload.password, email_lower)
 
     kc_sync = _sync_keycloak_user_or_502(
         request,
@@ -1192,7 +1824,7 @@ def create_org_user(
 def get_org_user_effective_permissions(
     user_id: str,
     request: Request,
-    principal: AuthenticatedPrincipal = Depends(require_tenant_admin),
+    principal: AuthenticatedPrincipal = Depends(require_org_permission("user:read")),
 ) -> dict[str, Any]:
     """What a member can actually do: merged permissions, resource scopes, layers, and which role grants what.
 
@@ -1224,8 +1856,11 @@ def get_org_user_effective_permissions(
             ]
             actions = []
             for op in ops:
-                codes = [op["code"], *op.get("aliases", [])]
-                if any(check_permission_match(granted, c) for c in codes):
+                # Services enforce the action's own code. A legacy alias counts only when held literally: matching it
+                # by rule would show "Edit" to a create-only role (both alias `<resource>:write`).
+                aliases = op.get("aliases", [])
+                if check_permission_match(granted, op["code"]) or any(a in granted for a in aliases):
+                    codes = [op["code"], *[a for a in aliases if a in granted]]
                     by = sorted({r for c in codes for r in granting_roles(access["roles"], c)})
                     actions.append({"action": op["action"], "label": op.get("label", op["action"]),
                                     "code": op["code"], "granted_by": by})
@@ -1263,7 +1898,7 @@ def update_org_user(
     user_id: str,
     payload: OrgUserUpdate,
     request: Request,
-    principal: AuthenticatedPrincipal = Depends(require_tenant_admin),
+    principal: AuthenticatedPrincipal = Depends(require_org_permission("user:update")),
 ) -> dict[str, Any]:
     """Update roles, 5-layer access, or status with immediate Redis + Keycloak enforcement."""
     assert principal.tenant_id is not None
@@ -1275,6 +1910,7 @@ def update_org_user(
     if role_names is not None:
         role_names = _assert_roles_exist_for_tenant(request, principal.tenant_id, role_names, principal)
     target_before = _find_org_user(request, principal.tenant_id, user_id)
+    _assert_actor_may_manage_member(principal, target_before)
     if _is_self(target_before, principal, user_id) and (
         payload.status == "SUSPENDED"
         or (role_names is not None and CanonicalRole.TENANT_ADMIN.value not in role_names)
@@ -1360,11 +1996,13 @@ def update_org_user(
 def delete_org_user(
     user_id: str,
     request: Request,
-    principal: AuthenticatedPrincipal = Depends(require_tenant_admin),
+    principal: AuthenticatedPrincipal = Depends(require_org_permission("user:delete")),
 ) -> dict[str, Any]:
     """Remove a member from this organisation, revoke sessions, and log SHA-256 audit."""
     assert principal.tenant_id is not None
-    if _is_self(_find_org_user(request, principal.tenant_id, user_id), principal, user_id):
+    target = _find_org_user(request, principal.tenant_id, user_id)
+    _assert_actor_may_manage_member(principal, target)
+    if _is_self(target, principal, user_id):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Organisation Admin cannot delete their own active account.",
@@ -1452,17 +2090,29 @@ def _collect_org_role_catalog(request: Request, tenant_id: str) -> list[dict[str
             "type": "Custom",
             "description": str(item.get("description") or ""),
             "layers": list(item.get("layers") or ["LAYER_1"]),
+            "permissions": sorted(str(p) for p in (item.get("permissions") or [])),
         }
         for item in custom_items
+        if not item.get("is_override")
     ]
+    overrides = _builtin_override_rows(request, tenant_id)
     for role in sorted(_ROLE_METADATA.keys(), key=lambda r: r.value):
         desc, layers = _ROLE_METADATA[role]
+        permissions = sorted(ROLE_PERMISSIONS.get(role, set()))
+        override = overrides.get(role.value)
+        if override is not None and override.get("is_hidden"):
+            continue
+        if override is not None:
+            desc = str(override.get("description") or desc)
+            layers = list(override.get("layers") or layers)
+            permissions = sorted(override.get("permissions") or [])
         catalog.append(
             {
                 "role": role.value,
                 "type": "Built-in",
                 "description": desc,
                 "layers": list(layers),
+                "permissions": permissions,
             }
         )
     return catalog
@@ -1583,7 +2233,7 @@ def _process_bulk_user_rows(
 @router.get("/users/bulk-template")
 def download_org_bulk_template(
     request: Request,
-    principal: AuthenticatedPrincipal = Depends(require_tenant_admin),
+    principal: AuthenticatedPrincipal = Depends(require_org_permission("user:create")),
 ) -> Response:
     """Generate a branded Excel (.xlsx) bulk-import template with role dropdowns scoped to this organisation."""
     assert principal.tenant_id is not None
@@ -1591,6 +2241,20 @@ def download_org_bulk_template(
     role_catalog = _collect_org_role_catalog(request, principal.tenant_id)
     licensed_layers: list[str] = list(profile.get("allowed_layers") or ["LAYER_1"])
     org_name = str(profile.get("name") or "Organisation")
+    licensed_set = set(licensed_layers)
+    layer_order = ["LAYER_1", "LAYER_2", "LAYER_3", "LAYER_4", "LAYER_5", "OBSERVABILITY"]
+
+    # Only offer roles this admin may actually assign; the upload applies the same check, so a role they cannot
+    # assign would fail row by row. Those roles are still listed in the reference, marked as not assignable.
+    for item in role_catalog:
+        try:
+            _assert_roles_exist_for_tenant(request, principal.tenant_id, [item["role"]], principal)
+            item["assignable"] = True
+        except HTTPException:
+            item["assignable"] = False
+        item["effective_layers"] = [layer for layer in layer_order if layer in item["layers"] and layer in licensed_set]
+    role_catalog.sort(key=lambda it: not it["assignable"])  # stable: custom first within each group
+    assignable_count = sum(1 for it in role_catalog if it["assignable"])
 
     wb = Workbook()
     ws_members = wb.active
@@ -1611,7 +2275,7 @@ def download_org_bulk_template(
     layer_badge_fill = PatternFill(start_color="FFF7ED", end_color="FFF7ED", fill_type="solid")
 
     # Row 1: Brand Title Banner
-    ws_members.merge_cells("A1:E1")
+    ws_members.merge_cells("A1:D1")
     ws_members["A1"] = f"AgentoNex — {org_name}  •  Bulk Member Import Template"
     ws_members["A1"].fill = banner_fill
     ws_members["A1"].font = Font(color="FFFFFF", bold=True, size=13)
@@ -1619,21 +2283,22 @@ def download_org_bulk_template(
     ws_members.row_dimensions[1].height = 32
 
     # Row 2: Instructions Banner
-    ws_members.merge_cells("A2:E2")
+    ws_members.merge_cells("A2:D2")
     ws_members["A2"] = (
-        "Fill members starting at Row 4. Use the dropdown in 'roles' (or separate multiple with |). "
-        "Leave 'allowed_layers' blank to auto-assign role defaults."
+        "Fill members starting at Row 4. Pick roles from the dropdown (separate several with |); a blank role means VIEWER. "
+        "Each member gets the layers their roles give, limited to what your organisation is licensed for. "
+        "See the Roles_Reference and Role_Permissions sheets for what each role allows."
     )
     ws_members["A2"].fill = sub_fill
     ws_members["A2"].font = Font(color="9A3412", size=9.5, italic=True)
     ws_members["A2"].alignment = Alignment(vertical="center", horizontal="left", indent=1, wrap_text=True)
-    for c_idx in range(1, 6):
+    for c_idx in range(1, 5):
         ws_members.cell(row=2, column=c_idx).border = Border(bottom=med_orange)
     ws_members.row_dimensions[2].height = 24
 
     # Row 3: Column Headers
-    headers = ["email", "first_name", "last_name", "roles", "allowed_layers"]
-    for col_idx, (title, width) in enumerate(zip(headers, (34, 20, 20, 30, 36)), start=1):
+    headers = ["email", "first_name", "last_name", "roles"]
+    for col_idx, (title, width) in enumerate(zip(headers, (34, 20, 20, 40)), start=1):
         cell = ws_members.cell(row=3, column=col_idx, value=title)
         cell.fill = header_fill
         cell.font = Font(color="FFFFFF", bold=True, size=10.5)
@@ -1646,7 +2311,7 @@ def download_org_bulk_template(
     # Rows 4-50: Pre-styled entry grid
     for r_idx in range(4, 51):
         ws_members.row_dimensions[r_idx].height = 21
-        for c_idx in range(1, 6):
+        for c_idx in range(1, 5):
             cell = ws_members.cell(row=r_idx, column=c_idx)
             cell.border = cell_border
             cell.alignment = Alignment(vertical="center", horizontal="left", indent=1)
@@ -1657,22 +2322,25 @@ def download_org_bulk_template(
     # Sheet 2: Roles_Reference
     ws_ref = wb.create_sheet("Roles_Reference")
     ws_ref.views.sheetView[0].showGridLines = True
-    ws_ref.merge_cells("A1:F1")
+    ws_ref.merge_cells("A1:H1")
     ws_ref["A1"] = f"{org_name} — Organisation Roles & Licensed 5-Layer Reference"
     ws_ref["A1"].fill = banner_fill
     ws_ref["A1"].font = Font(color="FFFFFF", bold=True, size=12)
     ws_ref["A1"].alignment = Alignment(vertical="center", horizontal="left", indent=1)
     ws_ref.row_dimensions[1].height = 30
 
-    ws_ref.merge_cells("A2:F2")
-    ws_ref["A2"] = "Custom roles created for your organisation appear first, followed by built-in AgentoNex roles."
+    ws_ref.merge_cells("A2:H2")
+    ws_ref["A2"] = (
+        "Roles you can assign are listed first (custom roles before built-in). Roles marked 'No' cannot be assigned by "
+        "your account and are rejected on upload. Role names are checked as written."
+    )
     ws_ref["A2"].fill = ref_sub_fill
     ws_ref["A2"].font = Font(color="475569", size=9.5, italic=True)
     ws_ref["A2"].alignment = Alignment(vertical="center", horizontal="left", indent=1)
     ws_ref.row_dimensions[2].height = 20
 
-    ref_headers = ["Role Name", "Type", "Description", "Default Layers", "", "Licensed Layers"]
-    for col_idx, (title, width) in enumerate(zip(ref_headers, (28, 13, 54, 34, 4, 24)), start=1):
+    ref_headers = ["Role Name", "Type", "Description", "Layers given (licensed)", "", "Licensed Layers", "Permissions", "You can assign"]
+    for col_idx, (title, width) in enumerate(zip(ref_headers, (28, 13, 54, 34, 4, 24, 13, 15)), start=1):
         ws_ref.column_dimensions[get_column_letter(col_idx)].width = width
         if col_idx == 5:
             continue
@@ -1696,9 +2364,15 @@ def download_org_bulk_template(
         c3 = ws_ref.cell(row=row_idx, column=3, value=item["description"])
         c3.font = Font(color="334155", size=9.5)
         c3.alignment = Alignment(vertical="center", horizontal="left", wrap_text=True)
-        c4 = ws_ref.cell(row=row_idx, column=4, value="|".join(item["layers"]))
+        c4 = ws_ref.cell(row=row_idx, column=4, value="|".join(item["effective_layers"]) or "(none licensed)")
         c4.font = Font(color="475569", size=9.5)
-        for c_obj in (c1, c2, c3, c4):
+        c7 = ws_ref.cell(row=row_idx, column=7, value=len(item["permissions"]))
+        c7.font = Font(color="475569", size=9.5)
+        c7.alignment = Alignment(vertical="center", horizontal="center")
+        c8 = ws_ref.cell(row=row_idx, column=8, value="Yes" if item["assignable"] else "No")
+        c8.font = Font(color="047857" if item["assignable"] else "B91C1C", bold=True, size=9.5)
+        c8.alignment = Alignment(vertical="center", horizontal="center")
+        for c_obj in (c1, c2, c3, c4, c7, c8):
             c_obj.border = cell_border
             if row_idx % 2 == 1 and c_obj is not c2:
                 c_obj.fill = zebra_fill
@@ -1710,7 +2384,7 @@ def download_org_bulk_template(
         c6.alignment = Alignment(vertical="center", horizontal="left", indent=1)
         c6.border = cell_border
 
-    last_role_row = max(4, len(role_catalog) + 3)
+    last_role_row = max(4, assignable_count + 3)
     roles_dv = DataValidation(
         type="list",
         formula1=f"=Roles_Reference!$A$4:$A${last_role_row}",
@@ -1724,17 +2398,29 @@ def download_org_bulk_template(
     ws_members.add_data_validation(roles_dv)
     roles_dv.add("D4:D500")
 
-    last_layer_row = max(4, len(licensed_layers) + 3)
-    layers_dv = DataValidation(
-        type="list",
-        formula1=f"=Roles_Reference!$F$4:$F${last_layer_row}",
-        allow_blank=True,
-    )
-    layers_dv.errorStyle = "warning"
-    layers_dv.promptTitle = "5-Layer Access (Optional)"
-    layers_dv.prompt = "Leave blank to auto-assign the selected role's default licensed layers, or enter pipe-separated layers."
-    ws_members.add_data_validation(layers_dv)
-    layers_dv.add("E4:E500")
+    # Sheet 3: one row per role and permission, so a role's access can be filtered and checked before assigning it.
+    ws_perm = wb.create_sheet("Role_Permissions")
+    ws_perm.merge_cells("A1:C1")
+    ws_perm["A1"] = f"{org_name} — What each role allows"
+    ws_perm["A1"].fill = banner_fill
+    ws_perm["A1"].font = Font(color="FFFFFF", bold=True, size=12)
+    ws_perm["A1"].alignment = Alignment(vertical="center", horizontal="left", indent=1)
+    ws_perm.row_dimensions[1].height = 30
+    for col_idx, (title, width) in enumerate(zip(("Role Name", "Area", "Permission"), (28, 20, 40)), start=1):
+        cell = ws_perm.cell(row=3, column=col_idx, value=title)
+        cell.fill = ref_header_fill
+        cell.font = Font(color="FFFFFF", bold=True, size=10)
+        cell.border = cell_border
+        ws_perm.column_dimensions[get_column_letter(col_idx)].width = width
+    perm_row = 4
+    for item in role_catalog:
+        for code in item["permissions"] or ["(no permissions)"]:
+            ws_perm.cell(row=perm_row, column=1, value=item["role"]).font = Font(color="0F172A", bold=True, size=10)
+            ws_perm.cell(row=perm_row, column=2, value=code.split(":", 1)[0] if ":" in code else "")
+            ws_perm.cell(row=perm_row, column=3, value=code)
+            perm_row += 1
+    ws_perm.freeze_panes = "A4"
+    ws_perm.auto_filter.ref = f"A3:C{max(perm_row - 1, 4)}"
 
     buffer = io.BytesIO()
     wb.save(buffer)
@@ -1786,7 +2472,7 @@ def _extract_rows_from_uploaded_file(filename: str, raw_bytes: bytes) -> list[tu
 async def bulk_upload_org_users_file(
     request: Request,
     file: UploadFile = File(...),
-    principal: AuthenticatedPrincipal = Depends(require_tenant_admin),
+    principal: AuthenticatedPrincipal = Depends(require_org_permission("user:create")),
 ) -> dict[str, Any]:
     """Bulk-create tenant users from an uploaded .xlsx template or .csv file."""
     assert principal.tenant_id is not None
@@ -1825,7 +2511,7 @@ async def bulk_upload_org_users_file(
 def bulk_upload_org_users(
     payload: BulkUploadRequest,
     request: Request,
-    principal: AuthenticatedPrincipal = Depends(require_tenant_admin),
+    principal: AuthenticatedPrincipal = Depends(require_org_permission("user:create")),
 ) -> dict[str, Any]:
     """Bulk-create tenant users from CSV text with formula sanitization and per-row error reporting."""
     assert principal.tenant_id is not None
@@ -1884,7 +2570,7 @@ def _mem_tenant_invitations(request: Request, tenant_id: str) -> dict[str, dict[
 @router.get("/smtp")
 def get_org_smtp_settings(
     request: Request,
-    principal: AuthenticatedPrincipal = Depends(require_tenant_admin),
+    principal: AuthenticatedPrincipal = Depends(require_org_permission("integration:read", console_access=True)),
 ) -> dict[str, Any]:
     """Retrieve SMTP email delivery configuration (password always masked)."""
     assert principal.tenant_id is not None
@@ -1896,12 +2582,17 @@ def get_org_smtp_settings(
 def update_org_smtp_settings(
     payload: OrgSmtpSettingsUpdate,
     request: Request,
-    principal: AuthenticatedPrincipal = Depends(require_tenant_admin),
+    principal: AuthenticatedPrincipal = Depends(require_org_permission("integration:update")),
 ) -> dict[str, Any]:
     """Save per-organisation encrypted SMTP credentials for invitation emails."""
     assert principal.tenant_id is not None
     _get_tenant_profile(request, principal.tenant_id)
     data = payload.model_dump()
+    if is_blocked_host(data["smtp_host"]):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="That mail server address is not allowed.",
+        )
     if data["enabled"] and (not data["smtp_host"] or not data["from_email"]):
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -1943,7 +2634,7 @@ def update_org_smtp_settings(
 def test_org_smtp_settings(
     payload: OrgSmtpTestRequest,
     request: Request,
-    principal: AuthenticatedPrincipal = Depends(require_tenant_admin),
+    principal: AuthenticatedPrincipal = Depends(require_org_permission("integration:test")),
 ) -> dict[str, Any]:
     """Send a live diagnostic test email using saved Org SMTP or global .env SMTP."""
     assert principal.tenant_id is not None
@@ -1967,7 +2658,7 @@ def test_org_smtp_settings(
 @router.get("/invitations")
 def list_org_invitations(
     request: Request,
-    principal: AuthenticatedPrincipal = Depends(require_tenant_admin),
+    principal: AuthenticatedPrincipal = Depends(require_org_permission("user:read")),
 ) -> dict[str, Any]:
     """List pending, accepted, expired, and revoked invitations for caller tenant."""
     assert principal.tenant_id is not None
@@ -1990,7 +2681,7 @@ def list_org_invitations(
 def create_org_invitation(
     payload: OrgInvitationCreate,
     request: Request,
-    principal: AuthenticatedPrincipal = Depends(require_tenant_admin),
+    principal: AuthenticatedPrincipal = Depends(require_org_permission("user:create")),
 ) -> dict[str, Any]:
     """Create a tokenized single-use email invite (optional Admin initial password never sent in email)."""
     assert principal.tenant_id is not None
@@ -2010,7 +2701,7 @@ def create_org_invitation(
         _restore_identity_removed_by_org(request, principal, email_lower)
 
     password_mode = "ADMIN_INITIAL" if payload.initial_password else "SELF_SERVE"
-    initial_pw_hash = hash_invite_password(payload.initial_password) if payload.initial_password else None
+    initial_pw_hash = hash_invite_password(payload.initial_password, email_lower) if payload.initial_password else None
     must_change = bool(payload.initial_password)
 
     if payload.initial_password:
@@ -2052,7 +2743,7 @@ def create_org_invitation(
                 request,
                 principal.tenant_id,
                 profile["name"],
-                user_passwords={email_lower: payload.password} if payload.password else None,
+                user_passwords={email_lower: payload.initial_password} if payload.initial_password else None,
             )
         except Exception:  # noqa: BLE001
             pass
@@ -2133,7 +2824,7 @@ def create_org_invitation(
 def resend_org_invitation(
     invite_id: str,
     request: Request,
-    principal: AuthenticatedPrincipal = Depends(require_tenant_admin),
+    principal: AuthenticatedPrincipal = Depends(require_org_permission("user:create")),
 ) -> dict[str, Any]:
     """Rotate token hash, refresh 7-day window, and re-send invitation email."""
     assert principal.tenant_id is not None
@@ -2189,7 +2880,7 @@ def resend_org_invitation(
 def revoke_org_invitation(
     invite_id: str,
     request: Request,
-    principal: AuthenticatedPrincipal = Depends(require_tenant_admin),
+    principal: AuthenticatedPrincipal = Depends(require_org_permission("user:delete")),
 ) -> dict[str, Any]:
     """Revoke a pending invitation so its link can no longer be used."""
     assert principal.tenant_id is not None
@@ -2217,7 +2908,7 @@ def revoke_org_invitation(
 @router.get("/settings")
 def get_org_security_settings(
     request: Request,
-    principal: AuthenticatedPrincipal = Depends(require_tenant_admin),
+    principal: AuthenticatedPrincipal = Depends(require_org_permission(console_access=True)),
 ) -> dict[str, Any]:
     """Retrieve TOTP MFA, session timeout, and Enterprise SSO settings for caller tenant."""
     assert principal.tenant_id is not None
@@ -2229,12 +2920,23 @@ def get_org_security_settings(
 def update_org_security_settings(
     payload: OrgSecuritySettingsUpdate,
     request: Request,
-    principal: AuthenticatedPrincipal = Depends(require_tenant_admin),
+    principal: AuthenticatedPrincipal = Depends(require_org_permission("tenant:security:manage")),
 ) -> dict[str, Any]:
     """Update TOTP MFA, session timeout, email domains, and SAML settings with audit trail."""
     assert principal.tenant_id is not None
     _get_tenant_profile(request, principal.tenant_id)
-    settings_data = payload.model_dump()
+    # A partial body changes only the fields it names; everything else keeps its current value.
+    current = _get_security_settings_dict(request, principal.tenant_id)
+    merged = {k: current[k] for k in OrgSecuritySettingsUpdate.model_fields if k in current}
+    merged.update(payload.model_dump(exclude_unset=True))
+    settings_data = OrgSecuritySettingsUpdate(**merged).model_dump()
+    if settings_data["auth_mode"] == "ENTERPRISE_SAML":
+        sso_url = str(settings_data.get("saml_sso_url") or "")
+        if not settings_data.get("saml_idp_entity_id") or not sso_url.lower().startswith("https://"):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="Enterprise SSO needs the identity provider entity ID and an https:// sign-in URL.",
+            )
 
     repo = getattr(request.app.state, "org_repo", None)
     if repo is not None:
@@ -2255,7 +2957,7 @@ def update_org_security_settings(
 @router.get("/mfa/status")
 def get_org_mfa_status(
     request: Request,
-    principal: AuthenticatedPrincipal = Depends(require_tenant_admin),
+    principal: AuthenticatedPrincipal = Depends(require_org_permission(console_access=True)),
 ) -> dict[str, Any]:
     """Return the signed-in Organisation Admin's personal 6-digit TOTP enrollment status."""
     assert principal.tenant_id is not None
@@ -2284,7 +2986,7 @@ def _totp_rotation_store(request: Request) -> dict[tuple[str, str], str]:
 @router.post("/mfa/enroll")
 def enroll_org_mfa(
     request: Request,
-    principal: AuthenticatedPrincipal = Depends(require_tenant_admin),
+    principal: AuthenticatedPrincipal = Depends(require_org_permission(console_access=True)),
 ) -> dict[str, Any]:
     """Generate a 160-bit Base32 secret & otpauth:// URI for Google/Microsoft Authenticator setup."""
     assert principal.tenant_id is not None
@@ -2319,10 +3021,11 @@ def enroll_org_mfa(
 def verify_org_mfa(
     payload: TotpVerifyRequest,
     request: Request,
-    principal: AuthenticatedPrincipal = Depends(require_tenant_admin),
+    principal: AuthenticatedPrincipal = Depends(require_org_permission(console_access=True)),
 ) -> dict[str, Any]:
     """Verify a 6-digit Authenticator code against the pending/enrolled secret and activate TOTP."""
     assert principal.tenant_id is not None
+    _mfa_guard(request, principal)
     repo = getattr(request.app.state, "org_repo", None)
     rec = (
         repo.get_mfa_enrollment(principal.tenant_id, principal.user_id)
@@ -2338,11 +3041,13 @@ def verify_org_mfa(
             detail="No TOTP secret generated yet. Click Enable / Generate Secret first.",
         )
     if not verify_totp_code(secret, payload.code):
+        _mfa_record_failure(request, principal)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid 6-digit Authenticator code. Please check your app clock and try again.",
         )
 
+    _mfa_failures(request).pop((str(principal.tenant_id), str(principal.user_id)), None)
     _totp_rotation_store(request).pop(rotation_key, None)
     if repo is not None:
         repo.upsert_mfa_enrollment(principal.tenant_id, principal.user_id, secret, enrolled=True)
@@ -2364,12 +3069,34 @@ def verify_org_mfa(
 @router.post("/mfa/disable")
 def disable_org_mfa(
     request: Request,
-    principal: AuthenticatedPrincipal = Depends(require_tenant_admin),
+    payload: TotpDisableRequest | None = None,
+    principal: AuthenticatedPrincipal = Depends(require_org_permission(console_access=True)),
 ) -> dict[str, Any]:
-    """Turn off personal TOTP enrollment for the signed-in Organisation Admin."""
+    """Turn off personal TOTP for the signed-in Organisation Admin; an active authenticator needs a valid code."""
     assert principal.tenant_id is not None
-    _totp_rotation_store(request).pop((principal.tenant_id, principal.user_id), None)
     repo = getattr(request.app.state, "org_repo", None)
+    rec = (
+        repo.get_mfa_enrollment(principal.tenant_id, principal.user_id)
+        if repo is not None
+        else request.app.state.org_totp_store.get((principal.tenant_id, principal.user_id))
+    )
+    if rec and rec.get("enrolled"):
+        # A stolen session alone must not be able to remove the second factor.
+        _mfa_guard(request, principal)
+        code = payload.code if payload else None
+        if not code:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Enter the 6-digit code from your authenticator app to turn it off.",
+            )
+        if not verify_totp_code(str(rec["totp_secret"]), code):
+            _mfa_record_failure(request, principal)
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid 6-digit Authenticator code. Please check your app clock and try again.",
+            )
+        _mfa_failures(request).pop((str(principal.tenant_id), str(principal.user_id)), None)
+    _totp_rotation_store(request).pop((principal.tenant_id, principal.user_id), None)
     if repo is not None:
         repo.delete_mfa_enrollment(principal.tenant_id, principal.user_id)
     else:
@@ -2388,7 +3115,7 @@ def disable_org_mfa(
 def get_org_usage(
     request: Request,
     period_month: str | None = Query(default=None, pattern=r"^\d{4}-\d{2}$"),
-    principal: AuthenticatedPrincipal = Depends(require_tenant_admin),
+    principal: AuthenticatedPrincipal = Depends(require_org_permission("billing:read")),
 ) -> dict[str, Any]:
     """Return quota utilization and resource consumption across the 5 layers."""
     assert principal.tenant_id is not None
@@ -2418,7 +3145,7 @@ def get_org_usage(
 def get_org_cost_dashboard(
     request: Request,
     period_month: str | None = Query(default=None, pattern=r"^\d{4}-\d{2}$"),
-    principal: AuthenticatedPrincipal = Depends(require_tenant_admin),
+    principal: AuthenticatedPrincipal = Depends(require_org_permission("billing:read")),
 ) -> dict[str, Any]:
     """Return operational COGS breakdown (LLM, infrastructure, integrations) for caller tenant."""
     assert principal.tenant_id is not None
@@ -2448,13 +3175,14 @@ def get_org_cost_dashboard(
 def get_org_audit_log(
     request: Request,
     action: str | None = Query(default=None, max_length=128),
-    principal: AuthenticatedPrincipal = Depends(require_tenant_admin),
+    limit: int | None = Query(default=2000, ge=1, le=100000),
+    principal: AuthenticatedPrincipal = Depends(require_org_permission("audit:read")),
 ) -> dict[str, Any]:
-    """Return immutable audit ledger entries scoped strictly to the caller's tenant_id."""
+    """Return immutable audit ledger entries scoped strictly to the caller's tenant_id (newest first, up to limit)."""
     assert principal.tenant_id is not None
     ledger = request.app.state.audit_ledger
     if hasattr(ledger, "list_for_tenant"):
-        entries = ledger.list_for_tenant(principal.tenant_id, action=action)
+        entries = ledger.list_for_tenant(principal.tenant_id, action=action, limit=limit)
         return {"items": entries, "total": len(entries)}
 
     entries = [
@@ -2471,13 +3199,14 @@ def get_org_audit_log(
         for idx, e in enumerate(ledger.records, start=1)
         if e.tenant_id == principal.tenant_id and (not action or e.action == action)
     ]
-    return {"items": list(reversed(entries)), "total": len(entries)}
+    newest = list(reversed(entries))
+    return {"items": newest[:limit] if limit else newest, "total": len(entries)}
 
 
 @router.get("/audit/verify")
 def verify_org_audit_chain(
     request: Request,
-    principal: AuthenticatedPrincipal = Depends(require_tenant_admin),
+    principal: AuthenticatedPrincipal = Depends(require_org_permission("audit:read")),
 ) -> dict[str, Any]:
     """Verify SHA-256 hash chain integrity for organisation audit records."""
     assert principal.tenant_id is not None
@@ -2518,11 +3247,17 @@ def verify_org_audit_chain(
 def export_org_audit_log(
     request: Request,
     format: Literal["csv", "json"] = Query(default="csv"),
-    principal: AuthenticatedPrincipal = Depends(require_tenant_admin),
+    principal: AuthenticatedPrincipal = Depends(require_org_permission("audit:export")),
 ) -> Response:
     """Export tenant-scoped audit trail as sanitized CSV or JSON."""
     assert principal.tenant_id is not None
-    entries = get_org_audit_log(request=request, action=None, principal=principal)["items"]
+    entries = get_org_audit_log(request=request, action=None, limit=None, principal=principal)["items"]
+    request.app.state.audit_ledger.append(
+        actor_id=principal.user_id,
+        action="ORG_AUDIT_EXPORTED",
+        tenant_id=principal.tenant_id,
+        payload={"format": format, "records": len(entries)},
+    )
 
     if format == "json":
         return Response(

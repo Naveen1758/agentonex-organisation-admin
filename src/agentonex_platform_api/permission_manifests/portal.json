@@ -1,6 +1,6 @@
 {
   "schema": "agentonex.permission-manifest/v1",
-  "version": "2026.12.08",
+  "version": "2026.12.15",
   "subdomain": {
     "code": "portal",
     "layer_code": "LAYER_1",
@@ -35,7 +35,14 @@
             }
           ],
           "resource_types": []
-        },
+        }
+      ]
+    },
+    {
+      "key": "people_access",
+      "label": "People & Access",
+      "description": "Who is in the organisation and what they may do.",
+      "subfeatures": [
         {
           "key": "members",
           "legacy_id": "l1_members",
@@ -75,6 +82,12 @@
               "code": "user:execute",
               "aliases": [],
               "description": "Suspend/reactivate & bulk CSV import"
+            },
+            {
+              "action": "manage",
+              "code": "member:manage",
+              "aliases": [],
+              "description": "Invite, suspend and re-send invitations for members"
             }
           ],
           "resource_types": []
@@ -121,7 +134,92 @@
             }
           ],
           "resource_types": []
+        }
+      ]
+    },
+    {
+      "key": "org_security",
+      "label": "Organisation & Security",
+      "description": "Profile, API keys and sign-in policy.",
+      "subfeatures": [
+        {
+          "key": "tenant",
+          "legacy_id": "l1_tenant",
+          "label": "Organisation Profile",
+          "description": "View and edit the organisation name, profile and licensed layers.",
+          "actions": [
+            {
+              "action": "view",
+              "code": "tenant:read",
+              "aliases": [],
+              "description": "View organisation profile & licensed layers"
+            },
+            {
+              "action": "edit",
+              "code": "tenant:update",
+              "aliases": [
+                "tenant:write"
+              ],
+              "description": "Update organisation settings"
+            }
+          ],
+          "resource_types": []
         },
+        {
+          "key": "api_keys",
+          "legacy_id": "l1_api_keys",
+          "label": "API Keys",
+          "description": "Create and revoke organisation API keys.",
+          "resource_types": [],
+          "actions": [
+            {
+              "action": "view",
+              "code": "tenant:read",
+              "aliases": [],
+              "description": "View organisation profile & licensed layers"
+            },
+            {
+              "action": "create",
+              "code": "tenant:api_key:create",
+              "aliases": [],
+              "description": "Generate organisation API keys"
+            },
+            {
+              "action": "delete",
+              "code": "tenant:api_key:revoke",
+              "aliases": [],
+              "description": "Revoke organisation API keys"
+            }
+          ]
+        },
+        {
+          "key": "security",
+          "legacy_id": "l1_security",
+          "label": "Sign-in & Security Policy",
+          "description": "Enforce TOTP MFA, session timeout, SAML 2.0 SSO and allowed email domains.",
+          "resource_types": [],
+          "actions": [
+            {
+              "action": "view",
+              "code": "tenant:read",
+              "aliases": [],
+              "description": "View organisation profile & licensed layers"
+            },
+            {
+              "action": "manage",
+              "code": "tenant:security:manage",
+              "aliases": [],
+              "description": "Enforce TOTP MFA, SAML SSO & domain rules"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "key": "billing_usage",
+      "label": "Billing, Usage & Plan",
+      "description": "Costs, quotas, plan and the organisation dashboard.",
+      "subfeatures": [
         {
           "key": "dashboard",
           "legacy_id": "l1_dashboard",
@@ -139,86 +237,6 @@
               "code": "dashboard:admin",
               "aliases": [],
               "description": "Export telemetry & executive CSV reports"
-            }
-          ],
-          "resource_types": []
-        },
-        {
-          "key": "tenant",
-          "legacy_id": "l1_tenant",
-          "label": "Org Profile, API Keys & Security",
-          "description": "Configure TOTP MFA policy, session timeout, SAML 2.0 SSO, API keys, and domains.",
-          "actions": [
-            {
-              "action": "view",
-              "code": "tenant:read",
-              "aliases": [],
-              "description": "View organisation profile & licensed layers"
-            },
-            {
-              "action": "create",
-              "code": "tenant:api_key:create",
-              "aliases": [],
-              "description": "Generate organisation API keys"
-            },
-            {
-              "action": "edit",
-              "code": "tenant:update",
-              "aliases": [
-                "tenant:write"
-              ],
-              "description": "Update organisation settings"
-            },
-            {
-              "action": "delete",
-              "code": "tenant:api_key:revoke",
-              "aliases": [],
-              "description": "Revoke organisation API keys"
-            },
-            {
-              "action": "manage",
-              "code": "tenant:security:manage",
-              "aliases": [],
-              "description": "Enforce TOTP MFA, SAML SSO & domain rules"
-            }
-          ],
-          "resource_types": []
-        },
-        {
-          "key": "integrations",
-          "legacy_id": "l1_integrations",
-          "label": "Global Integrations & Webhooks",
-          "description": "Configure global AI providers, SMTP relay, OAuth brokers, and webhooks.",
-          "actions": [
-            {
-              "action": "view",
-              "code": "integration:read",
-              "aliases": [],
-              "description": "View global integrations"
-            },
-            {
-              "action": "create",
-              "code": "integration:create",
-              "aliases": [],
-              "description": "Add global integrations & webhooks"
-            },
-            {
-              "action": "edit",
-              "code": "integration:update",
-              "aliases": [],
-              "description": "Update provider configs & SMTP"
-            },
-            {
-              "action": "delete",
-              "code": "integration:delete",
-              "aliases": [],
-              "description": "Remove global integrations"
-            },
-            {
-              "action": "execute",
-              "code": "integration:test",
-              "aliases": [],
-              "description": "Test SMTP & provider connectivity"
             }
           ],
           "resource_types": []
@@ -263,6 +281,73 @@
               "code": "billing:export",
               "aliases": [],
               "description": "Export billing & COGS reports"
+            }
+          ],
+          "resource_types": []
+        },
+        {
+          "key": "subscription",
+          "legacy_id": "l1_subscription",
+          "label": "Subscription & Plan",
+          "description": "See and change the organisation's plan.",
+          "resource_types": [],
+          "actions": [
+            {
+              "action": "view",
+              "code": "subscription:read",
+              "aliases": [],
+              "description": "View the subscription plan"
+            },
+            {
+              "action": "edit",
+              "code": "subscription:write",
+              "aliases": [],
+              "description": "Change the subscription plan"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "key": "integrations_email",
+      "label": "Integrations & Email",
+      "description": "AI providers, email relay and webhooks.",
+      "subfeatures": [
+        {
+          "key": "integrations",
+          "legacy_id": "l1_integrations",
+          "label": "Global Integrations & Webhooks",
+          "description": "Configure global AI providers, SMTP relay, OAuth brokers, and webhooks.",
+          "actions": [
+            {
+              "action": "view",
+              "code": "integration:read",
+              "aliases": [],
+              "description": "View global integrations"
+            },
+            {
+              "action": "create",
+              "code": "integration:create",
+              "aliases": [],
+              "description": "Add global integrations & webhooks"
+            },
+            {
+              "action": "edit",
+              "code": "integration:update",
+              "aliases": [],
+              "description": "Update provider configs & SMTP"
+            },
+            {
+              "action": "delete",
+              "code": "integration:delete",
+              "aliases": [],
+              "description": "Remove global integrations"
+            },
+            {
+              "action": "execute",
+              "code": "integration:test",
+              "aliases": [],
+              "description": "Test SMTP & provider connectivity"
             }
           ],
           "resource_types": []
@@ -332,6 +417,134 @@
               "code": "tenant:user:create",
               "aliases": [],
               "description": ""
+            }
+          ],
+          "resource_types": []
+        },
+        {
+          "key": "secrets_layer_2",
+          "label": "Scoped Secrets Manager (Layer 2)",
+          "description": "Manage Layer 2 (BI & AI Transformation) scoped secrets.",
+          "actions": [
+            {
+              "action": "view",
+              "code": "secrets:layer_2:read",
+              "aliases": [],
+              "description": "View Layer 2 secrets"
+            },
+            {
+              "action": "create",
+              "code": "secrets:layer_2:create",
+              "aliases": [],
+              "description": "Create Layer 2 secrets"
+            },
+            {
+              "action": "edit",
+              "code": "secrets:layer_2:update",
+              "aliases": [],
+              "description": "Update Layer 2 secrets"
+            },
+            {
+              "action": "delete",
+              "code": "secrets:layer_2:delete",
+              "aliases": [],
+              "description": "Delete Layer 2 secrets"
+            }
+          ],
+          "resource_types": []
+        },
+        {
+          "key": "secrets_layer_3",
+          "label": "Scoped Secrets Manager (Layer 3)",
+          "description": "Manage Layer 3 (Agent Development Studio) scoped secrets.",
+          "actions": [
+            {
+              "action": "view",
+              "code": "secrets:layer_3:read",
+              "aliases": [],
+              "description": "View Layer 3 secrets"
+            },
+            {
+              "action": "create",
+              "code": "secrets:layer_3:create",
+              "aliases": [],
+              "description": "Create Layer 3 secrets"
+            },
+            {
+              "action": "edit",
+              "code": "secrets:layer_3:update",
+              "aliases": [],
+              "description": "Update Layer 3 secrets"
+            },
+            {
+              "action": "delete",
+              "code": "secrets:layer_3:delete",
+              "aliases": [],
+              "description": "Delete Layer 3 secrets"
+            }
+          ],
+          "resource_types": []
+        },
+        {
+          "key": "secrets_layer_4",
+          "label": "Scoped Secrets Manager (Layer 4)",
+          "description": "Manage Layer 4 (Execution & Orchestration) scoped secrets.",
+          "actions": [
+            {
+              "action": "view",
+              "code": "secrets:layer_4:read",
+              "aliases": [],
+              "description": "View Layer 4 secrets"
+            },
+            {
+              "action": "create",
+              "code": "secrets:layer_4:create",
+              "aliases": [],
+              "description": "Create Layer 4 secrets"
+            },
+            {
+              "action": "edit",
+              "code": "secrets:layer_4:update",
+              "aliases": [],
+              "description": "Update Layer 4 secrets"
+            },
+            {
+              "action": "delete",
+              "code": "secrets:layer_4:delete",
+              "aliases": [],
+              "description": "Delete Layer 4 secrets"
+            }
+          ],
+          "resource_types": []
+        },
+        {
+          "key": "secrets_layer_5",
+          "label": "Scoped Secrets Manager (Layer 5)",
+          "description": "Manage Layer 5 (Presentation Layer) scoped secrets.",
+          "actions": [
+            {
+              "action": "view",
+              "code": "secrets:layer_5:read",
+              "aliases": [],
+              "description": "View Layer 5 secrets"
+            },
+            {
+              "action": "create",
+              "code": "secrets:layer_5:create",
+              "aliases": [],
+              "description": "Create Layer 5 secrets"
+            },
+            {
+              "action": "edit",
+              "code": "secrets:layer_5:update",
+              "aliases": [],
+              "description": "Update Layer 5 secrets"
+            },
+            {
+              "action": "delete",
+              "code": "secrets:layer_5:delete",
+              "aliases": [],
+              "description": "Delete Layer 5 secrets"
             }
           ],
           "resource_types": []

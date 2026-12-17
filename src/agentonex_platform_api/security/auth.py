@@ -8,6 +8,7 @@ from typing import Any, Iterator, Protocol
 import jwt
 from fastapi import Depends, HTTPException, Request, status
 
+from agentonex_authz.evaluators import check_permission_match
 from agentonex_authz.mapping import ROLE_PERMISSIONS
 from agentonex_authz.effective import merge_resource_scopes
 from agentonex_authz.roles import CanonicalRole, normalize_role
@@ -348,6 +349,98 @@ def require_tenant_admin(
     return principal
 
 
+_CONSOLE_BUILTIN_ROLES = frozenset(
+    r.value
+    for r in (
+        CanonicalRole.BI_ANALYST, CanonicalRole.BI_VALIDATOR, CanonicalRole.AGENT_DEVELOPER, CanonicalRole.PUBLISHER,
+        CanonicalRole.OPERATOR, CanonicalRole.APPROVER, CanonicalRole.VIEWER,
+    )
+)
+# Holding any of these means the member legitimately uses the organisation console.
+_CONSOLE_PERMISSION_PREFIXES = (
+    "user:", "role:", "billing:", "audit:", "integration:create", "integration:update", "integration:delete",
+    "integration:test", "dashboard:", "observability:console", "observability:alerts:create", "observability:alerts:update",
+    "observability:alerts:delete", "observability:alerts:test", "subscription:",
+    "member:", "tenant:update", "tenant:write", "tenant:security", "tenant:api_key",
+)
+
+
+def org_granted_permissions(request: Request, principal: AuthenticatedPrincipal) -> frozenset[str]:
+    """Permissions a non-admin may use in the organisation console: specific codes only.
+
+    A global wildcard such as the Viewer role's ``*:read`` is ignored here, otherwise every viewer could
+    read members, billing and the audit log. Namespace wildcards (``user:*``) and exact codes count.
+    """
+    granted: set[str] = set(_custom_role_permissions(request, principal))
+    overridden = _overridden_builtin_roles(request, principal)
+    for raw in principal.raw_roles:
+        # Exact canonical names only. Legacy aliases (ORG_ADMIN, admin, ...) normalise to TENANT_ADMIN
+        # in the token, and must not turn into admin permissions here. Platform roles have no console access.
+        name = raw.strip()
+        if name in _CONSOLE_BUILTIN_ROLES and name not in overridden:
+            granted.update(ROLE_PERMISSIONS.get(CanonicalRole(name), set()))
+    return frozenset(p for p in granted if not p.startswith("*") and not p.startswith("platform:"))
+
+
+def has_console_access(granted: frozenset[str] | set[str]) -> bool:
+    return any(p.startswith(_CONSOLE_PERMISSION_PREFIXES) for p in granted)
+
+
+def console_access_fields(
+    request: Request, principal: AuthenticatedPrincipal, is_org_admin: bool
+) -> dict[str, object]:
+    """What the portal needs to decide whether, and how much of, the organisation console to show."""
+    if is_org_admin:
+        return {"can_access_org_console": True, "org_console_permissions": []}
+    if not principal.tenant_id or CanonicalRole.SUPER_ADMIN in principal.roles:
+        return {"can_access_org_console": False, "org_console_permissions": []}
+    granted = org_granted_permissions(request, principal)
+    can = has_console_access(granted)
+    return {"can_access_org_console": can, "org_console_permissions": sorted(granted) if can else []}
+
+
+def require_org_permission(*required: str, console_access: bool = False):
+    """Dependency factory: Organisation Admins pass; anyone else needs every listed permission code.
+
+    ``console_access=True`` instead requires holding at least one organisation-console permission
+    (used for a console user's own account settings such as their authenticator).
+    """
+
+    def _dependency(
+        request: Request,
+        principal: AuthenticatedPrincipal = Depends(require_authenticated_user),
+    ) -> AuthenticatedPrincipal:
+        if not principal.tenant_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Organisation token missing tenant_id scope.",
+            )
+        try:
+            uuid.UUID(principal.tenant_id)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Organisation token has malformed tenant_id scope.",
+            ) from exc
+        if not _is_explicit_tenant_admin(principal):
+            if CanonicalRole.SUPER_ADMIN in principal.roles:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="TENANT_ADMIN privileges required for Organisation Admin.",
+                )
+            granted = org_granted_permissions(request, principal)
+            missing = [c for c in required if not check_permission_match(set(granted), c)]
+            if missing or (console_access and not has_console_access(granted)):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail=f"You do not have permission for this action ({', '.join(missing) or 'console access'}).",
+                )
+        _assert_tenant_active(request, principal.tenant_id)
+        return principal
+
+    return _dependency
+
+
 def get_tenant_rls_connection(
     request: Request,
     principal: AuthenticatedPrincipal = Depends(require_tenant_admin),
@@ -370,14 +463,40 @@ def resolve_principal_permissions(
         return frozenset({"*"})
 
     resolved: set[str] = set()
+    overridden = _overridden_builtin_roles(request, principal)
     for role in principal.roles:
+        if role.value in overridden:
+            continue  # this organisation edited (or removed) the role: its own permissions apply instead
         for perm in ROLE_PERMISSIONS.get(role, set()):
             if not perm.startswith("platform:"):
                 resolved.add(perm)
 
+    resolved.update(_custom_role_permissions(request, principal))
+    return frozenset(resolved)
+
+
+def _overridden_builtin_roles(request: Request, principal: AuthenticatedPrincipal) -> set[str]:
+    """Built-in roles of the principal that their organisation has edited or removed."""
+    if not principal.tenant_id or not principal.raw_roles:
+        return set()
+    repo = getattr(request.app.state, "org_repo", None)
+    if repo is not None and hasattr(repo, "list_custom_roles"):
+        try:
+            uuid.UUID(principal.tenant_id)
+            rows = repo.list_custom_roles(principal.tenant_id)
+        except ValueError:
+            return set()
+    else:
+        store = getattr(request.app.state, "org_custom_role_store", {})
+        rows = list(store.get(principal.tenant_id, {}).values())
+    return {str(r["role"]).upper() for r in rows if r.get("is_override")}
+
+
+def _custom_role_permissions(request: Request, principal: AuthenticatedPrincipal) -> list[str]:
+    """Permission codes granted by this tenant's custom roles that the principal holds."""
+    custom_perms: list[str] = []
     if principal.tenant_id and principal.raw_roles:
         repo = getattr(request.app.state, "org_repo", None)
-        custom_perms: list[str] = []
         if repo is not None and hasattr(repo, "get_permissions_for_roles"):
             try:
                 uuid.UUID(principal.tenant_id)
@@ -399,9 +518,7 @@ def resolve_principal_permissions(
                         s = str(p).strip()
                         if s and not s.startswith("platform:"):
                             custom_perms.append(s)
-        resolved.update(custom_perms)
-
-    return frozenset(resolved)
+    return custom_perms
 
 
 def resolve_principal_resource_scopes(

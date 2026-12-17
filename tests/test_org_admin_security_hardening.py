@@ -359,3 +359,24 @@ def test_session_cookie_lifetime_follows_organisation_setting(keys) -> None:
     assert _tenant_session_seconds(request, TENANT_A) == 3600
     app.state.org_settings_store[TENANT_A] = {"session_timeout_minutes": 15}
     assert _tenant_session_seconds(request, TENANT_A) == 900
+
+
+def test_smtp_host_cannot_point_at_cloud_metadata_or_link_local_addresses() -> None:
+    from test_effective_permissions import _setup
+    _, client, _, _, admin_a, _ = _setup()
+    put = lambda host: client.put("/api/v1/org-admin/smtp", headers=admin_a, json={"smtp_host": host, "smtp_port": 25, "from_email": "a@alpha.io"})
+    assert put("169.254.169.254").status_code == 422
+    assert put("metadata.google.internal").status_code == 422
+    assert put("smtp.alpha.io").status_code == 200
+
+
+def test_person_name_with_special_characters_is_422():
+    import pytest
+    from fastapi import HTTPException
+    from agentonex_platform_api.routes.org_admin import _assert_person_name_ok
+
+    for bad in ('=HYPERLINK("http://x")', "a@b", "x<y>", "'=1+1"):
+        with pytest.raises(HTTPException) as e:
+            _assert_person_name_ok(bad)
+        assert e.value.status_code == 422
+    _assert_person_name_ok("Anne-Marie", "O'Brien", "José", None)

@@ -133,7 +133,7 @@ def test_social_providers_and_totp_off_by_default_then_turn_on(monkeypatch) -> N
     assert res_ok_totp.status_code == 200
 
     # 5. Admin can turn OFF TOTP cleanly again
-    res_dis = client.post("/api/v1/org-admin/mfa/disable", headers=headers)
+    res_dis = client.post("/api/v1/org-admin/mfa/disable", headers=headers, json={"code": compute_totp_code(secret)})
     assert res_dis.status_code == 200
     assert res_dis.json()["enrolled"] is False
 

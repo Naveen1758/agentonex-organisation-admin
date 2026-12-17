@@ -2,10 +2,13 @@
 from __future__ import annotations
 
 import hashlib
+import logging
+import os
 import secrets
 import time
 from datetime import datetime, timezone
 from typing import Any
+from urllib.parse import urlencode
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from pydantic import BaseModel, Field
@@ -17,8 +20,12 @@ from agentonex_contracts.org_admin import (
     OrgInvitationSsoAccept,
     TenantSwitchRequest,
 )
+from agentonex_platform_api.security.client_ip import client_ip
+from agentonex_platform_api.security.login_throttle import ensure_not_throttled, record_failed_sign_in
+from agentonex_platform_api.security.app_label import app_label
 from agentonex_platform_api.security.auth import (
     AuthenticatedPrincipal,
+    console_access_fields,
     decode_and_verify_jwt,
     enrich_principal_from_db,
     require_authenticated_user,
@@ -28,6 +35,8 @@ from agentonex_platform_api.security.auth import (
 )
 from agentonex_platform_api.security.cookies import (
     clear_session_cookies,
+    read_id_token_hint,
+    set_id_token_hint_cookie,
     set_selected_tenant_cookie,
     set_superadmin_session_cookie,
     set_tenant_session_cookie,
@@ -36,6 +45,49 @@ from agentonex_platform_api.security.passwords import hash_invite_password
 from agentonex_platform_api.security.totp import build_otpauth_uri, generate_totp_secret, verify_totp_code
 
 router = APIRouter(prefix="/api/v1/auth", tags=["auth-session"])
+logger = logging.getLogger(__name__)
+
+
+def _tenant_for_email(request: Request, email: str) -> str | None:
+    """Organisation that should see a failed sign-in for this address, if any."""
+    email_lower = email.strip().lower()
+    repo = getattr(request.app.state, "org_repo", None)
+    if repo is not None:
+        record = repo.get_user_permissions_by_email(email_lower)
+        return str(record["tenant_id"]) if record and record.get("tenant_id") else None
+    for tenant_id, members in getattr(request.app.state, "org_user_store", {}).items():
+        if any(str(u.get("email", "")).lower() == email_lower for u in members.values()):
+            return tenant_id
+    return None
+
+
+def _audit_login_failure(
+    request: Request,
+    action: str,
+    account: str,
+    user_id: str | None = None,
+    tenant_id: str | None = None,
+) -> None:
+    """Record a rejected sign-in. Never pass the password or the code.
+
+    The attempt is already refused, so a ledger error is logged and does not change the response.
+    """
+    record_failed_sign_in(request)
+    try:
+        request.app.state.audit_ledger.append(
+            actor_id=user_id or account[:128],
+            action=action,
+            tenant_id=tenant_id or _tenant_for_email(request, account),
+            payload={"username": account, "ip": client_ip(request), "app": app_label(request)},
+        )
+    except Exception:  # noqa: BLE001
+        logger.error("Audit write failed for %s", action, exc_info=True)
+
+
+class LogoutRequest(BaseModel):
+    """Where the browser should land after Keycloak has ended its own session."""
+
+    return_to: str | None = Field(default=None, max_length=300)
 
 
 class SessionExchangeRequest(BaseModel):
@@ -178,6 +230,7 @@ def _bind_session_response(
         "raw_roles": sorted(principal.raw_roles),
         "permissions": resolved_permissions,
         "is_org_admin": is_org_admin,
+        **console_access_fields(request, principal, is_org_admin),
         "is_super_admin": is_super,
         "must_change_password": principal.must_change_password,
         "allowed_layers": effective_layers,
@@ -264,6 +317,7 @@ def _check_tenant_totp_policy(
                 },
             )
         if not verify_totp_code(str(mfa_rec["totp_secret"]), code):
+            _audit_login_failure(request, "AUTH_MFA_FAILED", account_label or user_id, user_id, tenant_id)
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail={
@@ -299,6 +353,7 @@ def _check_tenant_totp_policy(
             },
         )
     if not verify_totp_code(secret, code):
+        _audit_login_failure(request, "AUTH_MFA_FAILED", account_label or user_id, user_id, tenant_id)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail={
@@ -327,6 +382,7 @@ def oidc_login(
     response: Response,
 ) -> dict[str, Any]:
     """Authenticate credentials + conditional 6-digit TOTP via Keycloak OIDC and bind cookie."""
+    ensure_not_throttled(request)
     try:
         token_payload = request.app.state.keycloak_sync.authenticate_oidc(
             username=payload.username,
@@ -334,6 +390,7 @@ def oidc_login(
             totp=payload.totp,
         )
     except PermissionError as exc:
+        _audit_login_failure(request, "AUTH_LOGIN_FAILED", payload.username)
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=str(exc)) from exc
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(
@@ -366,11 +423,13 @@ def oidc_login(
     )
 
     session_info = _bind_session_response(access_token, request, response)
+    if token_payload.get("id_token"):
+        set_id_token_hint_cookie(response, str(token_payload["id_token"]))
     request.app.state.audit_ledger.append(
         actor_id=session_info["user_id"],
         action="AUTH_OIDC_LOGIN",
         tenant_id=session_info["tenant_id"],
-        payload={"username": payload.username, "cookie_scope": session_info["cookie_scope"]},
+        payload={"username": payload.username, "cookie_scope": session_info["cookie_scope"], "ip": client_ip(request), "app": app_label(request), "roles": session_info["raw_roles"]},
     )
     return session_info
 
@@ -428,6 +487,7 @@ def oidc_callback(
         ticket = secrets.token_urlsafe(32)
         store[ticket] = {
             "access_token": access_token,
+            "id_token": str(token_payload.get("id_token") or ""),
             "tenant_id": principal.tenant_id,
             "user_id": principal.user_id,
             "email": principal.email,
@@ -436,16 +496,20 @@ def oidc_callback(
         }
         raise HTTPException(status_code=exc.status_code, detail={**detail, "mfa_ticket": ticket}) from exc
 
-    return _complete_sso_session(access_token, request, response)
+    return _complete_sso_session(access_token, request, response, str(token_payload.get("id_token") or ""))
 
 
-def _complete_sso_session(access_token: str, request: Request, response: Response) -> dict[str, Any]:
+def _complete_sso_session(
+    access_token: str, request: Request, response: Response, id_token: str = ""
+) -> dict[str, Any]:
     session_info = _bind_session_response(access_token, request, response)
+    if id_token:
+        set_id_token_hint_cookie(response, id_token)
     request.app.state.audit_ledger.append(
         actor_id=session_info["user_id"],
         action="AUTH_SSO_LOGIN",
         tenant_id=session_info["tenant_id"],
-        payload={"cookie_scope": session_info["cookie_scope"]},
+        payload={"cookie_scope": session_info["cookie_scope"], "ip": client_ip(request), "app": app_label(request), "roles": session_info["raw_roles"]},
     )
     return session_info
 
@@ -457,6 +521,7 @@ def oidc_sso_mfa(
     response: Response,
 ) -> dict[str, Any]:
     """Complete an SSO login by verifying the 6-digit TOTP code bound to a short-lived MFA ticket."""
+    ensure_not_throttled(request)
     store = _mfa_ticket_store(request)
     entry = store.get(payload.mfa_ticket)
     if entry is None or entry["expires"] < time.monotonic():
@@ -481,7 +546,7 @@ def oidc_sso_mfa(
         account_label=entry.get("email"),
     )
     store.pop(payload.mfa_ticket, None)
-    return _complete_sso_session(str(entry["access_token"]), request, response)
+    return _complete_sso_session(str(entry["access_token"]), request, response, str(entry.get("id_token") or ""))
 
 
 @router.post("/session")
@@ -532,6 +597,7 @@ def get_current_session(
         "permissions": resolved_permissions,
         "resource_scopes": resolved_scopes,
         "is_org_admin": is_org_admin,
+        **console_access_fields(request, principal, is_org_admin),
         "is_super_admin": is_super,
         "must_change_password": principal.must_change_password,
         "allowed_layers": sorted(principal.allowed_layers),
@@ -767,6 +833,14 @@ def accept_invitation_with_password(
             temporary=False,
         )
     except Exception as exc:  # noqa: BLE001
+        # The link was consumed before the account was created; give it back so the person can try again.
+        if repo is not None:
+            repo.reopen_invitation(token_hash)
+        else:
+            found = _find_mem_invitation_by_hash(request, token_hash)
+            if found is not None and found[1].get("status") == "ACCEPTED":
+                found[1]["status"] = "PENDING"
+                found[1]["accepted_at"] = None
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail=f"Failed to provision account in Keycloak identity provider: {exc}",
@@ -782,7 +856,28 @@ def accept_invitation_with_password(
         payload={"email": accepted["email"], "method": "password"},
     )
 
-    # Automatically issue authenticated session when Keycloak live auth succeeds
+    # Automatically issue authenticated session when Keycloak live auth succeeds, unless this member must
+    # pass the organisation's authenticator step: that happens at the normal sign-in, never skipped here.
+    sec = (
+        repo.get_security_settings(accepted["tenant_id"])
+        if repo is not None
+        else request.app.state.org_settings_store.get(accepted["tenant_id"], {})
+    )
+    mfa_required = bool(sec.get("enforce_totp_mfa", False)) or _member_requires_totp(
+        request, accepted["tenant_id"], str(kc_res.get("keycloak_user_id") or accepted["user_id"]), accepted["email"]
+    )
+    if mfa_required:
+        return {
+            "accepted": True,
+            "signed_in": False,
+            "mfa_required": True,
+            "email": accepted["email"],
+            "tenant_id": accepted["tenant_id"],
+            "org_name": accepted["org_name"],
+            "roles": accepted["roles"],
+            "allowed_layers": accepted["allowed_layers"],
+        }
+
     if request.app.state.keycloak_sync.enabled:
         try:
             tok_data = request.app.state.keycloak_sync.authenticate_oidc(
@@ -893,6 +988,7 @@ def accept_invitation_via_sso(
         "raw_roles": sorted(updated_principal.raw_roles),
         "permissions": resolved_permissions,
         "is_org_admin": is_org_admin,
+        **console_access_fields(request, updated_principal, is_org_admin),
         "allowed_layers": sorted(updated_principal.allowed_layers),
         "memberships": memberships,
     }
@@ -933,6 +1029,7 @@ def switch_active_tenant(
         "permissions": sorted(resolve_principal_permissions(request, switched)),
         "resource_scopes": resolve_principal_resource_scopes(request, switched),
         "is_org_admin": is_org_admin,
+        **console_access_fields(request, switched, is_org_admin),
         "allowed_layers": sorted(switched.allowed_layers),
         "memberships": _format_memberships_public(memberships),
     }
@@ -972,7 +1069,7 @@ def change_initial_password(
         actor_id=principal.user_id,
         action="AUTH_PASSWORD_CHANGED",
         tenant_id=principal.tenant_id,
-        payload={"email": principal.email},
+        payload={"email": principal.email, "ip": client_ip(request), "app": app_label(request), "roles": sorted(principal.raw_roles)},
     )
     return {"changed": True, "must_change_password": False}
 
@@ -981,15 +1078,37 @@ def change_initial_password(
 def logout_session(
     request: Request,
     response: Response,
+    payload: LogoutRequest | None = None,
     principal: AuthenticatedPrincipal = Depends(require_authenticated_user),
 ) -> dict[str, Any]:
-    """Immediately blacklist token JTI in Redis (<1ms) and clear __Host- cookies."""
+    """Immediately blacklist token JTI in Redis (<1ms) and clear __Host- cookies.
+
+    When the sign-in kept the Keycloak ID token, also returns ``end_session_url``: Keycloak's logout address with
+    ``id_token_hint``, which ends the Keycloak session without its "Do you want to log out?" page. Keycloak only
+    redirects to post-logout addresses registered on the client, so ``return_to`` cannot be used as an open redirect.
+    """
     request.app.state.blacklist_store.revoke_token(principal.jti, ttl_seconds=3600)
+    end_session_url = _keycloak_end_session_url(request, payload.return_to if payload else None)
     clear_session_cookies(response)
     request.app.state.audit_ledger.append(
         actor_id=principal.user_id,
         action="AUTH_LOGOUT",
         tenant_id=principal.tenant_id,
-        payload={"jti": principal.jti},
+        payload={"jti": principal.jti, "ip": client_ip(request), "app": app_label(request), "roles": sorted(principal.raw_roles)},
     )
-    return {"logged_out": True, "revoked_jti": principal.jti}
+    return {"logged_out": True, "revoked_jti": principal.jti, "end_session_url": end_session_url}
+
+
+def _keycloak_end_session_url(request: Request, return_to: str | None) -> str | None:
+    id_token = read_id_token_hint(request.cookies)
+    origin = (request.headers.get("origin") or "").rstrip("/")
+    path = return_to or "/login"
+    if not id_token or not origin.startswith(("http://", "https://")) or not path.startswith("/") or path.startswith("//"):
+        return None
+    kc = request.app.state.keycloak_sync
+    params = {
+        "id_token_hint": id_token,
+        "post_logout_redirect_uri": f"{origin}{path}",
+        "client_id": os.getenv("KEYCLOAK_CLIENT_ID") or "agento-web",
+    }
+    return f"{kc.server_url}/realms/{kc.realm}/protocol/openid-connect/logout?{urlencode(params)}"

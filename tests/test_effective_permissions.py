@@ -135,3 +135,34 @@ def test_multi_org_lookup_and_cross_org_isolation() -> None:
         "email": "x@alpha.io", "first_name": "Xa", "last_name": "Yb", "roles": ["Beta Reports"],
         "allowed_layers": ["LAYER_2"]})
     assert res.status_code == 422
+
+
+def test_effective_tree_does_not_show_edit_for_a_create_only_role() -> None:
+    priv, pub = _rsa_pair()
+    client = TestClient(create_app(jwt_public_key=pub, internal_service_token="svc-secret"))
+    manifest = {
+        "schema": "agentonex.permission-manifest/v1", "version": "1",
+        "subdomain": {"code": "bi", "layer_code": "LAYER_2", "label": "BI", "service": "bi-svc"},
+        "features": [{"key": "kb", "label": "Knowledge", "subfeatures": [{"key": "main", "label": "Knowledge", "actions": [
+            {"action": "view", "code": "knowledge:read"},
+            {"action": "create", "code": "knowledge:create", "aliases": ["knowledge:write"]},
+            {"action": "edit", "code": "knowledge:update", "aliases": ["knowledge:write"]}]}]}],
+    }
+    assert client.post("/api/v1/registry/manifests", json=manifest, headers=TOKEN).status_code in (200, 201)
+    sup = {"Authorization": f"Bearer {_make_jwt(priv, 'su', 'jti-su', ['SUPER_ADMIN'])}"}
+    org = _org(client, sup, "eff-gamma", "Gamma Effective", "admin@gamma.io",
+               {"layer_1_portal": True, "layer_2_bi": True})
+    admin = {"Authorization": f"Bearer {_make_jwt(priv, 'gg', 'jti-gg', ['TENANT_ADMIN'], org)}"}
+    assert client.post("/api/v1/org-admin/roles", headers=admin, json={
+        "name": "Uploader", "description": "x", "permissions": ["knowledge:read", "knowledge:create"],
+        "allowed_layers": ["LAYER_2"]}).status_code == 201
+    user = client.post("/api/v1/org-admin/users", headers=admin, json={
+        "email": "up@gamma.io", "first_name": "U", "last_name": "P", "roles": ["Uploader"],
+        "allowed_layers": ["LAYER_2"]}).json()
+    user_id = (user.get("user") or user)["id"]
+
+    tree = client.get(f"/api/v1/org-admin/users/{user_id}/effective-permissions", headers=admin).json()["tree"]
+
+    actions = {a["action"] for layer in tree if layer["layer_code"] == "LAYER_2"
+               for mod in layer["modules"] if mod["name"] == "Knowledge" for a in mod["actions"]}
+    assert actions == {"view", "create"}
